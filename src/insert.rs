@@ -56,7 +56,8 @@ pub fn insert(text: &str, target: Option<i32>, mtm: MainThreadMarker) -> Result<
         (front_app() != target).then_some(Problem::AppChanged)
     };
     if let Some(problem) = blocked {
-        let _ = copy_only(text, mtm);
+        // If the clipboard refuses the text too, say that rather than claim it was copied.
+        copy_only(text, mtm)?;
         return Err(problem);
     }
     UNSENT.set(None);

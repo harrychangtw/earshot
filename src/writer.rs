@@ -104,7 +104,8 @@ impl Writer {
             let outcome = match (&done, copy) {
                 (Ok(()), true) => "copied",
                 (Ok(()), false) => "pasted",
-                (Err(_), _) => "not pasted",
+                (Err(_), true) => "not copied",
+                (Err(_), false) => "not pasted",
             };
             // Times only: what was said is never logged.
             eprintln!(
