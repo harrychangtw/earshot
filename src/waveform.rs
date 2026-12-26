@@ -7,17 +7,26 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{CALayer, CATransaction};
 use std::collections::VecDeque;
 
-const BARS: usize = 31;
-const BAR_WIDTH: f64 = 2.0;
+pub(crate) const BARS: usize = 40;
+pub(crate) const BAR_WIDTH: f64 = 2.0;
 /// From one bar to the next.
-const PITCH: f64 = 4.0;
-const MAX_HEIGHT: f64 = 24.0;
+pub(crate) const PITCH: f64 = 4.0;
+pub(crate) const MAX_HEIGHT: f64 = 24.0;
 /// Bars at each end that fade out.
-const FADE: usize = 5;
+const FADE: usize = 3;
+/// Room between the outermost bar and the end of the capsule. A full bar sits just inside the
+/// capsule's round end, which clips it.
+pub const WAVE_PADDING: f64 = 4.0;
 /// Seconds a bar takes to reach its new height: longer than a tick, so it never stops.
 const EASE: f64 = 0.12;
 
+/// The row of bars, without its padding.
 pub const WIDTH: f64 = (BARS - 1) as f64 * PITCH + BAR_WIDTH;
+
+/// Where bar `bar` starts, from the left of the capsule.
+fn bar_left(bar: usize) -> f64 {
+    WAVE_PADDING + bar as f64 * PITCH
+}
 
 pub struct Waveform {
     pub layer: Retained<CALayer>,
@@ -27,8 +36,8 @@ pub struct Waveform {
 }
 
 impl Waveform {
-    /// Bars centred on `middle`, starting at `left`.
-    pub fn new(left: f64, middle: f64) -> Waveform {
+    /// Bars centred on `middle`, spanning the capsule's width.
+    pub fn new(middle: f64) -> Waveform {
         let layer = CALayer::new();
         let white = NSColor::whiteColor().CGColor();
         layer.setShadowColor(Some(&white));
@@ -41,7 +50,7 @@ impl Waveform {
                 bar.setBackgroundColor(Some(&white));
                 bar.setCornerRadius(BAR_WIDTH / 2.0);
                 bar.setOpacity(opacity(i));
-                let x = left + i as f64 * PITCH + BAR_WIDTH / 2.0;
+                let x = bar_left(i) + BAR_WIDTH / 2.0;
                 bar.setPosition(NSPoint::new(x, middle));
                 layer.addSublayer(&bar);
                 bar
@@ -94,7 +103,13 @@ mod tests {
     #[test]
     fn the_ends_fade_alike() {
         assert_eq!(opacity(0), opacity(BARS - 1));
-        assert!(opacity(0) < opacity(2) && opacity(2) < opacity(FADE));
+        assert_eq!(opacity(0), 0.35);
+        assert!(opacity(0) < opacity(FADE - 1) && opacity(FADE - 1) < opacity(FADE));
+        assert_eq!(opacity(FADE), 1.0);
         assert_eq!(opacity(BARS / 2), 1.0);
+        // The last bar ends inside the capsule, and one more bar would not.
+        let last = BARS - 1;
+        assert!(bar_left(last) + BAR_WIDTH <= WIDTH + WAVE_PADDING);
+        assert!(bar_left(last + 1) + BAR_WIDTH > WIDTH + WAVE_PADDING);
     }
 }

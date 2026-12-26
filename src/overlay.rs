@@ -3,7 +3,7 @@
 
 use crate::audio;
 use crate::session::Status;
-use crate::waveform::{self, Waveform};
+use crate::waveform::{self, WAVE_PADDING, Waveform};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
@@ -20,6 +20,7 @@ use std::ptr::NonNull;
 use std::time::Duration;
 
 const HEIGHT: f64 = 40.0;
+/// Side padding around a message.
 const PADDING: f64 = 22.0;
 /// Distance from the bottom of the usable screen.
 const BOTTOM: f64 = 48.0;
@@ -48,7 +49,7 @@ pub struct Overlay {
 
 impl Overlay {
     pub fn new(hooks: Hooks, mtm: MainThreadMarker) -> Overlay {
-        let frame = pill_frame(waveform::WIDTH);
+        let frame = pill_frame(waveform::WIDTH, WAVE_PADDING);
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
             frame,
@@ -87,7 +88,7 @@ impl Overlay {
         );
         round(&tint, &NSColor::colorWithWhite_alpha(0.0, 0.62));
         glass.addSubview(&tint);
-        let waveform = Waveform::new(PADDING, HEIGHT / 2.0);
+        let waveform = Waveform::new(HEIGHT / 2.0);
         if let Some(layer) = tint.layer() {
             layer.addSublayer(&waveform.layer);
         }
@@ -161,7 +162,7 @@ impl Overlay {
         CATransaction::setDisableActions(true);
         self.waveform.layer.setHidden(text.is_some());
         CATransaction::commit();
-        let mut width = waveform::WIDTH;
+        let (mut width, mut padding) = (waveform::WIDTH, WAVE_PADDING);
         if let Some(text) = text {
             self.label.setStringValue(&NSString::from_str(text));
             self.label.sizeToFit();
@@ -169,8 +170,9 @@ impl Overlay {
             let y = (HEIGHT - size.height) / 2.0;
             self.label.setFrameOrigin(NSPoint::new(PADDING, y));
             width = size.width;
+            padding = PADDING;
         }
-        let mut frame = pill_frame(width);
+        let mut frame = pill_frame(width, padding);
         // The main screen is the one with the keyboard focus.
         if let Some(screen) = NSScreen::mainScreen(self.panel.mtm()) {
             let area = screen.visibleFrame();
@@ -182,9 +184,9 @@ impl Overlay {
     }
 }
 
-/// The pill around content of `width`, at the origin.
-fn pill_frame(width: f64) -> NSRect {
-    let size = NSSize::new((width + 2.0 * PADDING).ceil(), HEIGHT);
+/// The pill around content of `width` with `padding` on each side, at the origin.
+fn pill_frame(width: f64, padding: f64) -> NSRect {
+    let size = NSSize::new((width + 2.0 * padding).ceil(), HEIGHT);
     NSRect::new(NSPoint::ZERO, size)
 }
 
@@ -195,5 +197,38 @@ fn round(view: &NSView, color: &NSColor) {
         layer.setCornerRadius(HEIGHT / 2.0);
         layer.setMasksToBounds(true);
         layer.setBackgroundColor(Some(&color.CGColor()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_waveform_capsule_is_as_wide_as_before() {
+        let frame = pill_frame(waveform::WIDTH, WAVE_PADDING);
+        assert_eq!(frame.size.width, 166.0);
+        assert_eq!(frame.size.height, HEIGHT);
+        let text = pill_frame(40.0, PADDING);
+        assert_eq!(text.size.width, 84.0);
+    }
+
+    #[test]
+    fn a_full_bar_at_each_end_stays_inside_the_round_capsule() {
+        let frame = pill_frame(waveform::WIDTH, WAVE_PADDING);
+        let radius = HEIGHT / 2.0;
+        // The centre of the round end on each side.
+        for (bar, centre) in [(0, radius), (waveform::BARS - 1, frame.size.width - radius)] {
+            let left = waveform::WAVE_PADDING + bar as f64 * waveform::PITCH;
+            // The bar's corner farthest from the centre: its outer top corner.
+            let corner_x = if bar == 0 {
+                left
+            } else {
+                left + waveform::BAR_WIDTH
+            };
+            let dx = corner_x - centre;
+            let dy = (HEIGHT - waveform::MAX_HEIGHT) / 2.0;
+            assert!((dx * dx + dy * dy).sqrt() <= radius);
+        }
     }
 }
