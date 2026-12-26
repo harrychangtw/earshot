@@ -12,8 +12,7 @@ pub(crate) const BAR_WIDTH: f64 = 2.0;
 /// From one bar to the next.
 pub(crate) const PITCH: f64 = 4.0;
 pub(crate) const MAX_HEIGHT: f64 = 24.0;
-/// Bars at each end that fade out.
-const FADE: usize = 4;
+/// Bars at each end that fade out to nothing.
 /// Room between the outermost bar and the end of the capsule. A full bar sits just inside the
 /// capsule's round end, which clips it.
 pub const WAVE_PADDING: f64 = 4.0;
@@ -90,10 +89,10 @@ impl Waveform {
     }
 }
 
-/// Full in the middle, fading over the bars at each end.
+/// Full in the middle, fading out to nothing over the bars at each end.
 fn opacity(bar: usize) -> f32 {
     let from_end = bar.min(BARS - 1 - bar);
-    (0.25 + 0.75 * from_end as f32 / FADE as f32).min(1.0)
+    (from_end as f32 / FADE as f32).min(1.0)
 }
 
 #[cfg(test)]
@@ -103,7 +102,7 @@ mod tests {
     #[test]
     fn the_ends_fade_alike() {
         assert_eq!(opacity(0), opacity(BARS - 1));
-        assert_eq!(opacity(0), 0.25);
+        assert_eq!(opacity(0), 0.0);
         assert!(opacity(0) < opacity(FADE - 1) && opacity(FADE - 1) < opacity(FADE));
         assert_eq!(opacity(FADE), 1.0);
         assert_eq!(opacity(BARS / 2), 1.0);
