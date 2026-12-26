@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::NSPanel;
 use objc2_core_foundation::{CGPoint, CGSize};
 use objc2_core_graphics::CGMutablePath;
-use objc2_foundation::{NSArray, NSNumber, NSString, NSTimer};
+use objc2_foundation::{NSArray, NSNumber, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
 use objc2_quartz_core::{
     CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer,
     CATransaction, kCAAnimationLinear, kCALineCapRound, kCALineJoinRound,
@@ -188,8 +188,12 @@ impl Done {
                 part(&done);
             }
         });
-        // SAFETY: called on the main thread, so the timer joins the main run loop.
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(seconds, false, &block) };
+        // SAFETY: called on the main thread, where the run loop and its block live.
+        unsafe {
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(seconds, false, &block);
+            // The common modes, so the finish also runs while a menu is held open.
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
     }
 }
 

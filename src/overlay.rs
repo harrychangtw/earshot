@@ -35,8 +35,6 @@ const OUTLINE_RED_GREEN_BLUE: f64 = 24.0 / 255.0;
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
 /// Seconds between waveform steps. The timer runs only while the microphone is open.
 const TICK: f64 = 0.05;
-/// Seconds the bars take to fall into the capsule's centre at the end of a dictation.
-const COLLAPSE: f64 = 0.12;
 
 /// What the overlay calls back on the main thread, where its owner can reach it.
 #[derive(Clone, Copy)]
@@ -154,7 +152,7 @@ impl Overlay {
             Status::Done => {
                 self.waveform.clear();
                 self.present(None);
-                self.waveform.collapse(COLLAPSE);
+                self.waveform.collapse(crate::check::COLLAPSE);
                 Done::new(
                     Retained::clone(&self.panel),
                     Retained::clone(&self.glass),
