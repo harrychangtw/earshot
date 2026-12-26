@@ -41,7 +41,9 @@ impl Problem {
                 "Model missing. Run: {} download",
                 std::env::current_exe().unwrap_or_default().display()
             ),
-            Problem::SecureInput => "A password field has the keyboard, nothing typed".into(),
+            Problem::SecureInput => {
+                "Typing is protected here, nothing typed. The menu-bar microphone has the text".into()
+            }
             Problem::AppChanged => "Another app is in front, nothing typed. The menu-bar microphone has the text".into(),
             Problem::Failed(why) => format!("Dictation failed: {why}"),
         }
@@ -79,6 +81,8 @@ pub struct Session<S> {
     recording: bool,
     /// The last recording was cut off at the cap.
     capped: bool,
+    /// Transcripts not done yet.
+    writing: usize,
 }
 
 impl<S: Stage> Session<S> {
@@ -88,10 +92,14 @@ impl<S: Stage> Session<S> {
             id: 0,
             recording: false,
             capped: false,
+            writing: 0,
         }
     }
 
     pub fn on(&mut self, event: Event) {
+        if matches!(event, Event::Done(_)) {
+            self.writing -= 1;
+        }
         match event {
             Event::Key(Command::Start, _) if !self.recording => {
                 self.id += 1;
@@ -116,8 +124,8 @@ impl<S: Stage> Session<S> {
                 self.finish(Instant::now());
             }
             Event::Full(_) => {}
-            // The next recording already has the overlay.
-            Event::Done(_) if self.recording => {}
+            // A later recording already has the overlay.
+            Event::Done(_) if self.recording || self.writing > 0 => {}
             Event::Done(Ok(())) if self.capped => self.stage.show(Status::Message {
                 text: "Stopped at 60 seconds, the longest recording".into(),
                 beep: false,
@@ -135,6 +143,7 @@ impl<S: Stage> Session<S> {
         } else if !has_speech(&samples) {
             self.report(&Problem::NoSpeech);
         } else {
+            self.writing += 1;
             self.stage.show(Status::Writing);
             self.stage.transcribe(samples, at);
         }
@@ -276,6 +285,19 @@ mod tests {
         s.on(key(Command::Start));
         s.on(Event::Done(Err(Problem::NoSpeech)));
         assert_eq!(s.stage.shown.last(), Some(&Status::Listening));
+    }
+
+    #[test]
+    fn the_overlay_stays_until_the_last_transcript_is_done() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        for _ in 0..2 {
+            s.on(key(Command::Start));
+            s.on(key(Command::Finish));
+        }
+        s.on(Event::Done(Ok(())));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Writing));
+        s.on(Event::Done(Ok(())));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
     }
 
     #[test]

@@ -1,10 +1,13 @@
 //! From Whisper's output to the text that is inserted.
 
+/// Whisper's mark for a silent stretch, which can follow real words.
+const BLANK: &str = "[BLANK_AUDIO]";
+
 /// Cleans a transcript for insertion: one line, no control characters (so a paste can never press
 /// Enter or send an escape sequence), `replacements` applied, and a space at the end so the
 /// next dictation does not run into it. `None` when nothing was said.
 pub fn finish(raw: &str, replacements: &[(String, String)]) -> Option<String> {
-    let line = one_line(raw);
+    let line = one_line(&raw.replace(BLANK, " "));
     if !line.chars().any(char::is_alphanumeric) || is_annotation(&line) {
         return None;
     }
@@ -98,6 +101,7 @@ mod tests {
             assert_eq!(plain(raw), None, "{raw:?}");
         }
         assert!(plain("(a) or (b)").is_some());
+        assert_eq!(plain("Ship it. [BLANK_AUDIO]").unwrap(), "Ship it. ");
     }
 
     #[test]

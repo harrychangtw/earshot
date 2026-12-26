@@ -37,6 +37,9 @@ fn rms(samples: &[f32]) -> f32 {
 /// A level as a height from 0 to 1: a quiet room (0.002) is 0 and loud speech (0.2) 1. By ear,
 /// then bent so that syllables stand out.
 pub fn rms_to_height(rms: f32) -> f64 {
+    if !rms.is_finite() {
+        return 0.0;
+    }
     ((f64::from(rms).log10() + 2.7) / 2.0)
         .clamp(0.0, 1.0)
         .powf(1.8)
@@ -231,6 +234,7 @@ mod tests {
         assert_eq!(rms_to_height(0.0015), 0.0);
         assert!((0.3..0.6).contains(&rms_to_height(0.03)));
         assert_eq!(rms_to_height(0.5), 1.0);
+        assert_eq!(rms_to_height(f32::NAN), 0.0);
         assert_eq!(rms(&[]), 0.0);
         assert_eq!(rms(&[0.5, -0.5]), 0.5);
     }
