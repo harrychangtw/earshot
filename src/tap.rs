@@ -29,9 +29,9 @@ pub fn trusted() -> bool {
 }
 
 /// The key event `ty` as the hotkey reads it.
-fn input_of(ty: u32, key: u16, flags: u64) -> Option<Input> {
+fn input_of(ty: u32, key: u16, repeat: bool, flags: u64) -> Option<Input> {
     match ty {
-        kCGEventKeyDown => Some(Input::Down { key }),
+        kCGEventKeyDown => Some(Input::Down { key, repeat }),
         kCGEventKeyUp => Some(Input::Up { key }),
         kCGEventFlagsChanged if key == RIGHT_OPTION => Some(if flags & NX_DEVICERALTKEYMASK != 0 {
             let others = kCGEventFlagMaskShift
@@ -45,17 +45,21 @@ fn input_of(ty: u32, key: u16, flags: u64) -> Option<Input> {
             Input::TalkUp
         }),
         // Another modifier, pressed or released: either way the hold is a shortcut now.
-        kCGEventFlagsChanged => Some(Input::Down { key }),
+        kCGEventFlagsChanged => Some(Input::Down { key, repeat: false }),
         _ => None,
     }
 }
 
 fn feed(input: Input, at: Instant) -> bool {
     let verdict = HOTKEY.with_borrow_mut(|h| h.feed(input));
-    if let (Some(command), Some(sink)) = (verdict.command, SINK.get()) {
+    send(verdict.command, at);
+    verdict.swallow
+}
+
+fn send(command: Option<Command>, at: Instant) {
+    if let (Some(command), Some(sink)) = (command, SINK.get()) {
         sink(command, at);
     }
-    verdict.swallow
 }
 
 extern "C" fn on_event(_: *mut c_void, ty: u32, event: CGEventRef, _: *mut c_void) -> CGEventRef {
@@ -63,7 +67,8 @@ extern "C" fn on_event(_: *mut c_void, ty: u32, event: CGEventRef, _: *mut c_voi
     if ty == kCGEventTapDisabledByTimeout || ty == kCGEventTapDisabledByUserInput {
         if !trusted() {
             // The grant is gone: leave, so the tap goes with the process.
-            std::process::exit(0);
+            crate::app::quit();
+            return event;
         }
         let tap = TAP.load(Ordering::SeqCst);
         if !tap.is_null() {
@@ -71,14 +76,14 @@ extern "C" fn on_event(_: *mut c_void, ty: u32, event: CGEventRef, _: *mut c_voi
         }
         // The release may have been missed while the tap was off.
         let flags = unsafe { CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) };
-        if flags & kCGEventFlagMaskAlternate == 0 {
-            feed(Input::TalkUp, at);
-        }
+        let held = flags & NX_DEVICERALTKEYMASK != 0;
+        send(HOTKEY.with_borrow_mut(|h| h.resync(held)), at);
         return event;
     }
-    let (key, flags, mark) = unsafe {
+    let (key, repeat, flags, mark) = unsafe {
         (
             CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) as u16,
+            CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0,
             CGEventGetFlags(event),
             CGEventGetIntegerValueField(event, kCGEventSourceUserData),
         )
@@ -86,10 +91,15 @@ extern "C" fn on_event(_: *mut c_void, ty: u32, event: CGEventRef, _: *mut c_voi
     if mark == OWN_EVENT {
         return event;
     }
-    match input_of(ty, key, flags) {
+    match input_of(ty, key, repeat, flags) {
         Some(input) if feed(input, at) => std::ptr::null_mut(),
         _ => event,
     }
+}
+
+/// Whether the tap is installed.
+pub fn running() -> bool {
+    !TAP.load(Ordering::SeqCst).is_null()
 }
 
 /// Installs the tap on its own thread, so a busy main thread never delays typing.
@@ -130,18 +140,15 @@ pub fn start(sink: Sink) -> bool {
 mod tests {
     use super::*;
 
-    const RIGHT: u64 = kCGEventFlagMaskAlternate | NX_DEVICERALTKEYMASK;
+    const RIGHT: u64 = NX_DEVICERALTKEYMASK;
 
     #[test]
     fn right_option_alone_talks() {
-        let input = |flags| input_of(kCGEventFlagsChanged, RIGHT_OPTION, flags);
+        let input = |flags| input_of(kCGEventFlagsChanged, RIGHT_OPTION, false, flags);
         assert_eq!(input(RIGHT), Some(Input::TalkDown { chord: false }));
         assert_eq!(input(0), Some(Input::TalkUp));
         // Released while left Option stays down.
-        assert_eq!(
-            input(kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK),
-            Some(Input::TalkUp)
-        );
+        assert_eq!(input(NX_DEVICELALTKEYMASK), Some(Input::TalkUp));
     }
 
     #[test]
@@ -153,7 +160,7 @@ mod tests {
             NX_DEVICELALTKEYMASK,
         ] {
             assert_eq!(
-                input_of(kCGEventFlagsChanged, RIGHT_OPTION, RIGHT | other),
+                input_of(kCGEventFlagsChanged, RIGHT_OPTION, false, RIGHT | other),
                 Some(Input::TalkDown { chord: true })
             );
         }
@@ -162,8 +169,11 @@ mod tests {
     #[test]
     fn other_modifiers_count_as_keys() {
         assert_eq!(
-            input_of(kCGEventFlagsChanged, 55, kCGEventFlagMaskCommand),
-            Some(Input::Down { key: 55 })
+            input_of(kCGEventFlagsChanged, 55, false, kCGEventFlagMaskCommand),
+            Some(Input::Down {
+                key: 55,
+                repeat: false
+            })
         );
     }
 }

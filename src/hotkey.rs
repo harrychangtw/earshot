@@ -13,9 +13,10 @@ pub enum Input {
         chord: bool,
     },
     TalkUp,
-    /// Any other key or modifier went down.
+    /// Any other key or modifier went down; `repeat` when it was held already.
     Down {
         key: u16,
+        repeat: bool,
     },
     Up {
         key: u16,
@@ -57,6 +58,15 @@ pub struct Hotkey {
 }
 
 impl Hotkey {
+    /// Catches up after events were missed; `held` is whether the talk key is down now.
+    pub fn resync(&mut self, held: bool) -> Option<Command> {
+        self.esc_hidden = false;
+        if held {
+            None
+        } else {
+            self.feed(Input::TalkUp).command
+        }
+    }
     pub fn feed(&mut self, input: Input) -> Verdict {
         match input {
             // With another modifier it is a shortcut, not talking.
@@ -78,7 +88,12 @@ impl Hotkey {
                     swallow: was != Hold::Up,
                 }
             }
-            Input::Down { key: ESC } if self.hold == Hold::Talking => {
+            // An Esc held since before belongs to the app, which must see its release: it cancels
+            // like any other key below.
+            Input::Down {
+                key: ESC,
+                repeat: false,
+            } if self.hold == Hold::Talking => {
                 self.hold = Hold::Spent;
                 self.esc_hidden = true;
                 Verdict {
@@ -86,8 +101,10 @@ impl Hotkey {
                     swallow: true,
                 }
             }
-            // Autorepeat of the Esc that cancelled.
-            Input::Down { key: ESC } if self.esc_hidden => Verdict {
+            Input::Down {
+                key: ESC,
+                repeat: true,
+            } if self.esc_hidden => Verdict {
                 command: None,
                 swallow: true,
             },
@@ -126,6 +143,15 @@ mod tests {
             .collect()
     }
 
+    fn down(key: u16) -> Input {
+        Input::Down { key, repeat: false }
+    }
+
+    const ESC_REPEAT: Input = Input::Down {
+        key: ESC,
+        repeat: true,
+    };
+
     const DOWN: Input = Input::TalkDown { chord: false };
 
     #[test]
@@ -141,11 +167,11 @@ mod tests {
         assert_eq!(
             run(&[
                 DOWN,
-                Input::Down { key: ESC },
-                Input::Down { key: ESC },
+                down(ESC),
+                ESC_REPEAT,
                 Input::Up { key: ESC },
                 Input::TalkUp,
-                Input::Down { key: ESC },
+                down(ESC),
                 Input::Up { key: ESC },
             ]),
             [
@@ -163,12 +189,7 @@ mod tests {
     #[test]
     fn esc_released_after_the_talk_key_is_still_hidden() {
         assert_eq!(
-            run(&[
-                DOWN,
-                Input::Down { key: ESC },
-                Input::TalkUp,
-                Input::Up { key: ESC }
-            ])[3],
+            run(&[DOWN, down(ESC), Input::TalkUp, Input::Up { key: ESC }])[3],
             (None, true)
         );
     }
@@ -176,12 +197,7 @@ mod tests {
     #[test]
     fn another_key_makes_it_a_modifier() {
         assert_eq!(
-            run(&[
-                DOWN,
-                Input::Down { key: V },
-                Input::Up { key: V },
-                Input::TalkUp
-            ]),
+            run(&[DOWN, down(V), Input::Up { key: V }, Input::TalkUp]),
             [
                 (Some(Command::Start), true),
                 (Some(Command::Cancel), false),
@@ -202,8 +218,33 @@ mod tests {
     #[test]
     fn typing_without_the_talk_key_passes() {
         assert_eq!(
-            run(&[Input::Down { key: V }, Input::Up { key: V }]),
+            run(&[down(V), Input::Up { key: V }]),
             [(None, false), (None, false)]
         );
+    }
+
+    #[test]
+    fn esc_held_from_before_cancels_but_stays_with_the_app() {
+        assert_eq!(
+            run(&[down(ESC), DOWN, ESC_REPEAT, Input::Up { key: ESC }]),
+            [
+                (None, false),
+                (Some(Command::Start), true),
+                (Some(Command::Cancel), false),
+                (None, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn resync_ends_a_missed_release_and_forgets_esc() {
+        let mut hotkey = Hotkey::default();
+        hotkey.feed(DOWN);
+        assert_eq!(hotkey.resync(true), None);
+        assert_eq!(hotkey.resync(false), Some(Command::Finish));
+        hotkey.feed(DOWN);
+        hotkey.feed(down(ESC));
+        assert_eq!(hotkey.resync(false), None);
+        assert!(!hotkey.feed(down(ESC)).swallow);
     }
 }

@@ -15,13 +15,14 @@ pub const kCGEventFlagsChanged: u32 = 12;
 pub const kCGEventTapDisabledByTimeout: u32 = 0xFFFF_FFFE;
 pub const kCGEventTapDisabledByUserInput: u32 = 0xFFFF_FFFF;
 pub const kCGKeyboardEventKeycode: u32 = 9;
+pub const kCGKeyboardEventAutorepeat: u32 = 8;
 pub const kCGEventSourceUserData: u32 = 42;
 pub const kCGEventSourceStatePrivate: i32 = -1;
 pub const kCGEventSourceStateCombinedSessionState: i32 = 0;
 
 pub const kCGEventFlagMaskShift: u64 = 0x0002_0000;
 pub const kCGEventFlagMaskControl: u64 = 0x0004_0000;
-pub const kCGEventFlagMaskAlternate: u64 = 0x0008_0000;
+
 pub const kCGEventFlagMaskCommand: u64 = 0x0010_0000;
 /// Device bits inside the event flags: which side's Option key is down.
 pub const NX_DEVICELALTKEYMASK: u64 = 0x20;

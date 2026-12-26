@@ -7,8 +7,9 @@ cursor of whatever app has the keyboard. Nothing is sent anywhere, and Enter is 
 - Right Option with another key still works as a modifier and records nothing.
 - The microphone is open only while the key is held. Sound stays in memory and is dropped after
   transcription; no file is written and nothing said is logged.
-- The text goes in through the clipboard and Cmd+V, and your clipboard comes back half a second
-  later. Clipboard managers are told to skip it.
+- The text goes in through the clipboard and Cmd+V, and your clipboard comes back 1.5 seconds
+  later. Clipboard managers are told to skip it, and it is not shared with your other devices. If
+  another app has come to the front in the meantime, the text stays on the clipboard instead.
 - In a password field, or anywhere else macOS protects typing, nothing is inserted.
 
 English only. Needs an Apple silicon Mac with macOS 14 or later.

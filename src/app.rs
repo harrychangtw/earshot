@@ -3,21 +3,33 @@
 use crate::audio::Recording;
 use crate::config::Config;
 use crate::ffi::{AXIsProcessTrustedWithOptions, CFTypeRef, kAXTrustedCheckOptionPrompt};
+use crate::insert::{front_app, restore_now};
 use crate::menu::Menu;
 use crate::overlay::Overlay;
 use crate::session::{Event, Problem, Session, Stage, Status};
 use crate::writer::{Job, spawn};
 use crate::{microphone, model, tap};
-use dispatch2::DispatchQueue;
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use objc2_foundation::{NSDictionary, NSNumber, NSString};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationWillTerminateNotification,
+};
+use objc2_foundation::{
+    NSDictionary, NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNumber,
+    NSString, ns_string,
+};
 use std::cell::RefCell;
-use std::sync::mpsc::{Sender, channel};
+use std::ptr::NonNull;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 const ACCESSIBILITY: &str =
     "Accessibility is off. System Settings > Privacy & Security > Accessibility: turn on Earshot";
+
+/// How long after the Accessibility switch moves the answer is read.
+const SETTLE: Duration = Duration::from_millis(300);
+const TRUST_RECHECK: Duration = Duration::from_secs(60);
 
 struct Screen {
     menu: Menu,
@@ -86,7 +98,11 @@ impl Stage for Mac {
     }
 
     fn transcribe(&mut self, samples: Vec<f32>, released: Instant) {
-        let _ = self.jobs.send(Job::Write { samples, released });
+        let _ = self.jobs.send(Job::Write {
+            samples,
+            released,
+            target: front_app(),
+        });
     }
 
     fn show(&mut self, status: Status) {
@@ -103,19 +119,77 @@ pub fn run() {
         menu: Menu::new(mtm),
         overlay: Overlay::new(mtm),
     }));
+    restore_at_quit();
+    let trust = watch_accessibility();
     let config = Config::load().unwrap_or_else(|e| {
         warn(format!("Settings not read, using defaults: {e}"));
         Config::default()
     });
     std::thread::Builder::new()
         .name("earshot-session".into())
-        .spawn(move || dictate(config))
+        .spawn(move || dictate(config, trust))
         .expect("a thread");
     app.run();
 }
 
+/// Quits the ordinary way, from any thread.
+pub fn quit() {
+    DispatchQueue::main().exec_async(|| {
+        let mtm = MainThreadMarker::new().expect("the main queue");
+        NSApplication::sharedApplication(mtm).terminate(None);
+    });
+}
+
+/// Gives the clipboard back when the app quits, whichever way.
+fn restore_at_quit() {
+    let block = RcBlock::new(|_: NonNull<NSNotification>| restore_now());
+    // SAFETY: the block runs on the posting thread, which for this notification is the main one.
+    // The observer lives as long as the app.
+    unsafe {
+        let token = NSNotificationCenter::defaultCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(NSApplicationWillTerminateNotification),
+                None,
+                None,
+                &block,
+            );
+        std::mem::forget(token);
+    }
+}
+
+/// Watches the Accessibility switch. Turned off while the tap runs, earshot must quit at once: a
+/// tap without its grant can hold up the whole keyboard. Every change is also sent to the
+/// returned channel.
+fn watch_accessibility() -> Receiver<()> {
+    let (changed, changes) = channel();
+    let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+        let changed = changed.clone();
+        // The notification can come a moment before the answer changes.
+        let when = DispatchTime::try_from(SETTLE).unwrap_or(DispatchTime::NOW);
+        let _ = DispatchQueue::main().after(when, move || {
+            if tap::running() && !tap::trusted() {
+                quit();
+            }
+            let _ = changed.send(());
+        });
+    });
+    // SAFETY: called on the main thread, where distributed notifications arrive. The observer
+    // lives as long as the app.
+    unsafe {
+        let token = NSDistributedNotificationCenter::defaultCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(ns_string!("com.apple.accessibility.api")),
+                None,
+                None,
+                &block,
+            );
+        std::mem::forget(token);
+    }
+    changes
+}
+
 /// Waits for the permissions, then handles events for as long as the app runs.
-fn dictate(config: Config) {
+fn dictate(config: Config, trust: Receiver<()>) {
     let (events, incoming) = channel();
     let jobs = spawn(config, events.clone());
     microphone::ask();
@@ -128,7 +202,8 @@ fn dictate(config: Config) {
         ask_for_accessibility();
         warn(ACCESSIBILITY.into());
         while !tap::trusted() {
-            std::thread::sleep(Duration::from_secs(1));
+            // Woken by the switch; the timeout is for a change that was not announced.
+            let _ = trust.recv_timeout(TRUST_RECHECK);
         }
     }
     let keys = events.clone();
