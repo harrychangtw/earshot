@@ -8,8 +8,8 @@ use objc2_core_foundation::{CGPoint, CGSize};
 use objc2_core_graphics::CGMutablePath;
 use objc2_foundation::{NSArray, NSNumber, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
 use objc2_quartz_core::{
-    CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer,
-    CATransaction, kCAAnimationLinear, kCALineCapRound, kCALineJoinRound,
+    CABasicAnimation, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CAShapeLayer, CATransaction, kCAAnimationLinear, kCALineCapRound, kCALineJoinRound,
     kCAMediaTimingFunctionEaseOut,
 };
 use std::cell::Cell;
@@ -124,8 +124,9 @@ impl Check {
 /// The finish of one dictation: its later parts, each one waiting for the one before.
 pub struct Done {
     panel: Retained<NSPanel>,
-    /// The capsule's content, which fades at the end.
+    /// The capsule's glass and its tint, which fade at the end.
     glass: Retained<CALayer>,
+    tint: Retained<CALayer>,
     wave: Retained<CALayer>,
     check: Rc<Check>,
     /// The number of the status shown last; a part does nothing once it has moved on.
@@ -137,6 +138,7 @@ impl Done {
     pub fn new(
         panel: Retained<NSPanel>,
         glass: Retained<CALayer>,
+        tint: Retained<CALayer>,
         wave: Retained<CALayer>,
         check: Rc<Check>,
         live: Rc<Cell<u64>>,
@@ -145,6 +147,7 @@ impl Done {
         Rc::new(Done {
             panel,
             glass,
+            tint,
             wave,
             check,
             live,
@@ -165,19 +168,15 @@ impl Done {
         self.after(COLLAPSE + STROKE + HOLD, Done::fade);
         self.after(TOTAL, |done| {
             done.panel.orderOut(None);
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            done.glass.setOpacity(1.0);
-            CATransaction::commit();
+            unfade(&done.glass);
+            unfade(&done.tint);
         });
     }
 
     /// Fades the whole capsule out: glass, outline, bars and check.
     fn fade(&self) {
-        CATransaction::begin();
-        CATransaction::setAnimationDuration(FADE);
-        self.glass.setOpacity(0.0);
-        CATransaction::commit();
+        fade(&self.glass);
+        fade(&self.tint);
     }
 
     /// Each part is due from now, on the main run loop, so a late one holds up none of the next.
@@ -195,6 +194,32 @@ impl Done {
             NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
         }
     }
+}
+
+/// Fades `layer` out over [`FADE`]. An explicit animation, since AppKit keeps a view's layer
+/// from animating by itself.
+fn fade(layer: &CALayer) {
+    let fade = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+    // SAFETY: numbers, which `opacity` takes.
+    unsafe {
+        fade.setFromValue(Some(&NSNumber::numberWithDouble(1.0)));
+        fade.setToValue(Some(&NSNumber::numberWithDouble(0.0)));
+    }
+    fade.setDuration(FADE);
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    layer.setOpacity(0.0);
+    CATransaction::commit();
+    layer.addAnimation_forKey(&fade, None);
+}
+
+/// Back to full, with no fade left running.
+pub fn unfade(layer: &CALayer) {
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    layer.removeAllAnimations();
+    layer.setOpacity(1.0);
+    CATransaction::commit();
 }
 
 /// Three numbers, for a keyframe's values or key times.

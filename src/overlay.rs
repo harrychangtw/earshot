@@ -51,8 +51,9 @@ pub struct Overlay {
     label: Retained<NSTextField>,
     timer: Option<Retained<NSTimer>>,
     check: Rc<crate::check::Check>,
-    /// What the capsule shows, which fades at the end of a dictation.
+    /// The capsule's glass and its tint, which fade at the end of a dictation.
     glass: Retained<CALayer>,
+    tint_layer: Retained<CALayer>,
     /// The number of the status shown last, shared with the finishes still to come.
     live: Rc<Cell<u64>>,
     hooks: Hooks,
@@ -110,10 +111,13 @@ impl Overlay {
             frame.size.width / 2.0,
             HEIGHT / 2.0,
         )));
-        let glass = tint
+        let tint_layer = tint
             .layer()
             .expect("the tint view draws its background in a layer");
-        glass.addSublayer(&check.layer);
+        tint_layer.addSublayer(&check.layer);
+        let glass = glass
+            .layer()
+            .expect("the glass view is told to use a layer");
         let label = NSTextField::labelWithString(&NSString::new(), mtm);
         label.setFont(Some(&NSFont::systemFontOfSize(13.0)));
         label.setTextColor(Some(&NSColor::whiteColor()));
@@ -124,6 +128,7 @@ impl Overlay {
             label,
             check,
             glass,
+            tint_layer,
             live: Rc::new(Cell::new(0)),
             timer: None,
             hooks,
@@ -138,11 +143,8 @@ impl Overlay {
         // Whatever a finish in flight left behind is undone before anything else is shown.
         if !matches!(status, Status::Done) {
             self.check.reset();
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            self.glass.removeAllAnimations();
-            self.glass.setOpacity(1.0);
-            CATransaction::commit();
+            crate::check::unfade(&self.glass);
+            crate::check::unfade(&self.tint_layer);
         }
         if let Some(timer) = self.timer.take() {
             timer.invalidate();
@@ -150,12 +152,20 @@ impl Overlay {
         match status {
             Status::Idle => self.panel.orderOut(None),
             Status::Done => {
+                // A pill that was hidden meanwhile stays hidden.
+                if !self.panel.isVisible() {
+                    return;
+                }
+                // A fade still running from the finish before ends here, not over this one.
+                crate::check::unfade(&self.glass);
+                crate::check::unfade(&self.tint_layer);
                 self.waveform.clear();
                 self.present(None);
                 self.waveform.collapse(crate::check::COLLAPSE);
                 Done::new(
                     Retained::clone(&self.panel),
                     Retained::clone(&self.glass),
+                    Retained::clone(&self.tint_layer),
                     Retained::clone(&self.waveform.layer),
                     Rc::clone(&self.check),
                     Rc::clone(&self.live),
