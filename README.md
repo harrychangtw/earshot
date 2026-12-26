@@ -15,6 +15,9 @@ cursor of whatever app has the keyboard. Nothing is sent anywhere, and Enter is 
   back. A crash within those 1.5 seconds leaves the dictated text on the clipboard.
 - In a password field, or anywhere else macOS protects typing, nothing is inserted; "Copy last
   dictation" has the text.
+- While you talk, a black shape with a live waveform grows out of the Dynamic Island of a MacBook
+  Pro that has one, and shrinks back when the text is in. On any other screen it is a dark pill near
+  the bottom. With Reduce Motion on it appears and disappears without growing.
 
 English only. Needs an Apple silicon Mac with macOS 14 or later.
 
