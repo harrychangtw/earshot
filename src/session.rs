@@ -8,6 +8,8 @@ use std::time::Instant;
 
 /// Shorter recordings are taps, not talking: they end without a message.
 const TAP: usize = SAMPLE_RATE * 3 / 10;
+/// The line shown when a recording reached the sixty-second cap.
+const CAP_NOTICE: &str = "Stopped at 60 seconds, the longest recording";
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -177,7 +179,7 @@ fn notice_text(notice: PlainNotice) -> (String, bool) {
     match notice {
         PlainNotice::Failed(problem) => problem_text(&problem),
         PlainNotice::Copied => ("Copied to clipboard".into(), false),
-        PlainNotice::Capped => ("Stopped at 60 seconds, the longest recording".into(), false),
+        PlainNotice::Capped => (CAP_NOTICE.into(), false),
     }
 }
 
@@ -335,7 +337,7 @@ impl<S: Stage> Session<S> {
     fn show_plain_ok(&mut self, copied: bool, capped: bool) {
         if capped {
             self.stage.show(Status::Message {
-                text: "Stopped at 60 seconds, the longest recording".into(),
+                text: CAP_NOTICE.into(),
                 beep: false,
             });
         } else if copied {
@@ -350,10 +352,11 @@ impl<S: Stage> Session<S> {
 
     fn finish_command(&mut self, outcome: Result<Finished, Problem>, notice: Option<PlainNotice>) {
         let command_notice = match outcome {
-            Ok(Finished::Pasted(Some(note))) => Some((note, false)),
-            Ok(_) if self.capped => {
-                Some(("Stopped at 60 seconds, the longest recording".into(), false))
+            Ok(Finished::Pasted(Some(note))) if self.capped => {
+                Some((format!("{CAP_NOTICE} · {note}"), false))
             }
+            Ok(Finished::Pasted(Some(note))) => Some((note, false)),
+            Ok(_) if self.capped => Some((CAP_NOTICE.into(), false)),
             Ok(_) => None,
             Err(problem) => Some(problem_text(&problem)),
         };
@@ -977,5 +980,25 @@ mod tests {
             s.stage.shown.last(),
             Some(Status::Message { text, .. }) if text.contains("60 seconds")
         ));
+    }
+
+    #[test]
+    fn a_command_that_falls_back_at_the_cap_keeps_both_notices() {
+        let mut s = session(0.1, MAX_SAMPLES);
+        s.on(key(Command::StartVoice));
+        s.on(Event::Full(1));
+        s.on(command_text(1, "open obsidian"));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Pasted(Some("Roost unreachable, pasted".into()))),
+        });
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Message {
+                text: "Stopped at 60 seconds, the longest recording · Roost unreachable, pasted"
+                    .into(),
+                beep: false,
+            })
+        );
     }
 }

@@ -28,9 +28,7 @@ const STATUS_TEXT: usize = 44;
 /// How long scanned project and Raycast indexes are kept before a fresh scan.
 const INDEX_TTL: Duration = Duration::from_secs(300);
 /// How long the first command waits for an index scan already under way.
-const WARM_WAIT: Duration = Duration::from_secs(2);
-/// How long a scan may run before another attempt is allowed.
-const SCAN_GRACE: Duration = Duration::from_secs(30);
+const WARM_WAIT: Duration = Duration::from_secs(5);
 /// How long an app launch may take to hand back control.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -156,40 +154,37 @@ pub fn spawn(config: Commands, events: Sender<Event>, latest: Arc<AtomicU64>) ->
             let launcher = System::new(&config);
             let (fresh_tx, fresh_rx) = channel();
             let mut catalog: Option<Catalog> = None;
-            let mut refreshing: Option<Instant> = None;
+            let mut refreshing = false;
             for job in rx {
-                while let Ok(fresh) = fresh_rx.try_recv() {
-                    refreshing = None;
-                    if let Ok(fresh) = fresh {
+                while let Ok(result) = fresh_rx.try_recv() {
+                    refreshing = false;
+                    if let Ok(fresh) = result {
                         catalog = Some(fresh);
                     }
                 }
-                if refreshing.is_some_and(|started| started.elapsed() >= SCAN_GRACE) {
-                    refreshing = None;
-                }
                 match job {
                     Job::Warm => {
-                        if refreshing.is_none()
+                        if !refreshing
                             && catalog.as_ref().is_none_or(Catalog::stale)
                             && start_scan(&config, &fresh_tx)
                         {
-                            refreshing = Some(Instant::now());
+                            refreshing = true;
                         }
                     }
                     Job::Route(request) => {
                         if catalog.is_none() {
-                            if refreshing.is_none() && start_scan(&config, &fresh_tx) {
-                                refreshing = Some(Instant::now());
+                            if !refreshing && start_scan(&config, &fresh_tx) {
+                                refreshing = true;
                             }
-                            if refreshing.is_some() {
+                            if refreshing {
                                 match fresh_rx.recv_timeout(WARM_WAIT) {
                                     Ok(Ok(fresh)) => {
                                         catalog = Some(fresh);
-                                        refreshing = None;
+                                        refreshing = false;
                                     }
                                     Ok(Err(()))
                                     | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                        refreshing = None;
+                                        refreshing = false;
                                     }
                                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                                 }
@@ -204,11 +199,11 @@ pub fn spawn(config: Commands, events: Sender<Event>, latest: Arc<AtomicU64>) ->
                             let current = catalog.as_ref().unwrap_or(&empty);
                             handle(&config, &launcher, current, &events, &latest, request);
                         }
-                        if refreshing.is_none()
+                        if !refreshing
                             && catalog.as_ref().is_none_or(Catalog::stale)
                             && start_scan(&config, &fresh_tx)
                         {
-                            refreshing = Some(Instant::now());
+                            refreshing = true;
                         }
                     }
                 }

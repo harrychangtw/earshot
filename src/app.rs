@@ -113,6 +113,7 @@ impl Stage for Mac {
             let _ = events.send(Event::Full(id));
         });
         self.recording = Some(recording.map_err(Problem::Failed)?);
+        // Only a recording that really opened may drop an older in-flight command.
         self.latest.store(id, Ordering::SeqCst);
         Ok(())
     }

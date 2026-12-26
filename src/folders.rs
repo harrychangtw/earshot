@@ -5,6 +5,9 @@ use crate::config::expand;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Most of a project's doc read to find its one-line description.
+const MAX_DOC: u64 = 64 * 1024;
+
 /// One folder a Claude session can be started in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
@@ -207,10 +210,15 @@ fn is_project(path: &Path) -> bool {
 
 /// The first plain paragraph line in one of the folder's docs, cut to a short line.
 fn describe(path: &Path) -> String {
+    use std::io::Read;
     for doc in ["README.md", "CLAUDE.md", "AGENTS.md"] {
-        let Ok(text) = std::fs::read_to_string(path.join(doc)) else {
+        let Ok(file) = std::fs::File::open(path.join(doc)) else {
             continue;
         };
+        let mut text = String::new();
+        if file.take(MAX_DOC).read_to_string(&mut text).is_err() {
+            continue;
+        }
         if let Some(line) = summary(&text) {
             return shorten(&line, 160);
         }

@@ -66,11 +66,13 @@ fn is_timeout(transport: &ureq::Transport) -> bool {
     use std::error::Error as _;
     let mut source = transport.source();
     while let Some(error) = source {
-        if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            return matches!(
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && matches!(
                 io.kind(),
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            );
+            )
+        {
+            return true;
         }
         source = error.source();
     }

@@ -33,6 +33,12 @@ impl Index {
     pub fn scan(roots: &[PathBuf]) -> Index {
         let mut scripts = Vec::new();
         for root in roots {
+            let Ok(meta) = std::fs::symlink_metadata(root) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             collect(root, MAX_DEPTH, &mut scripts);
         }
         scripts.sort_by(|a, b| {
@@ -405,6 +411,13 @@ mod tests {
                 .iter()
                 .any(|script| script.path.ends_with("linked.sh"))
         );
+        let linked_root = outside.0.join("linked-root");
+        std::fs::create_dir_all(&linked_root).unwrap();
+        write(&linked_root.join("inside.sh"), WORD_COUNT, true);
+        let link = temp.0.join("root-link");
+        std::os::unix::fs::symlink(&linked_root, &link).unwrap();
+        let from_link = Index::scan(std::slice::from_ref(&link));
+        assert!(from_link.scripts.is_empty(), "{:?}", from_link.scripts);
     }
 
     #[test]
