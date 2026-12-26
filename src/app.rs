@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::ffi::{AXIsProcessTrustedWithOptions, CFTypeRef, kAXTrustedCheckOptionPrompt};
 use crate::insert::{front_app, restore_now};
 use crate::menu::Menu;
-use crate::overlay::Overlay;
+use crate::overlay::{Hooks, Overlay};
 use crate::session::{Event, Problem, Session, Stage, Status};
 use crate::writer::{Job, spawn};
 use crate::{microphone, model, tap};
@@ -48,7 +48,7 @@ fn show(status: Status) {
         SCREEN.with_borrow_mut(|s| {
             if let Some(s) = s {
                 s.menu.listening(status == Status::Listening, mtm);
-                s.overlay.show(&status, expire);
+                s.overlay.show(&status);
             }
         });
     });
@@ -58,6 +58,14 @@ fn expire(shown: u64) {
     SCREEN.with_borrow_mut(|s| {
         if let Some(s) = s {
             s.overlay.expire(shown);
+        }
+    });
+}
+
+fn tick() {
+    SCREEN.with_borrow_mut(|s| {
+        if let Some(s) = s {
+            s.overlay.tick();
         }
     });
 }
@@ -118,7 +126,7 @@ pub fn run() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     SCREEN.set(Some(Screen {
         menu: Menu::new(mtm),
-        overlay: Overlay::new(mtm),
+        overlay: Overlay::new(Hooks { expire, tick }, mtm),
     }));
     restore_at_quit();
     let trust = watch_accessibility();

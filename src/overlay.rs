@@ -1,36 +1,54 @@
-//! The small pill near the bottom of the screen: listening, writing, or a short message.
-//! It never takes focus or clicks. Main thread only.
+//! The small glass pill near the bottom of the screen: a waveform while listening and writing, or
+//! a short message. It never takes focus or clicks. Main thread only.
 
+use crate::audio;
 use crate::session::Status;
+use crate::waveform::{self, Waveform};
+use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBeep, NSColor, NSFont, NSPanel, NSScreen, NSStatusWindowLevel,
-    NSTextField, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSTimer};
+use objc2_quartz_core::CATransaction;
+use std::ptr::NonNull;
 use std::time::Duration;
 
-const HEIGHT: f64 = 32.0;
-const PADDING: f64 = 14.0;
-const DOT: f64 = 8.0;
-const GAP: f64 = 8.0;
+const HEIGHT: f64 = 40.0;
+const PADDING: f64 = 22.0;
 /// Distance from the bottom of the usable screen.
 const BOTTOM: f64 = 48.0;
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
+/// Seconds between waveform steps. The timer runs only while the microphone is open.
+const TICK: f64 = 0.05;
+
+/// What the overlay calls back on the main thread, where its owner can reach it.
+#[derive(Clone, Copy)]
+pub struct Hooks {
+    /// Message number `.0` has been up long enough: call `expire`.
+    pub expire: fn(u64),
+    /// Time for the next waveform step: call `tick`.
+    pub tick: fn(),
+}
 
 pub struct Overlay {
     panel: Retained<NSPanel>,
-    dot: Retained<NSView>,
+    waveform: Waveform,
     label: Retained<NSTextField>,
+    timer: Option<Retained<NSTimer>>,
+    hooks: Hooks,
     /// Counts status changes, so a message's timer never hides what came after it.
     shown: u64,
 }
 
 impl Overlay {
-    pub fn new(mtm: MainThreadMarker) -> Overlay {
-        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(100.0, HEIGHT));
+    pub fn new(hooks: Hooks, mtm: MainThreadMarker) -> Overlay {
+        let frame = pill_frame(waveform::WIDTH);
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
             frame,
@@ -42,55 +60,73 @@ impl Overlay {
         panel.setLevel(NSStatusWindowLevel);
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setHasShadow(true);
+        // The shadow would draw a hard line around the pill.
+        panel.setHasShadow(false);
         panel.setIgnoresMouseEvents(true);
         panel.setHidesOnDeactivate(false);
+        panel.setAppearance(
+            NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
+        );
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary
                 | NSWindowCollectionBehavior::Stationary
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
-        let pill = NSView::initWithFrame(NSView::alloc(mtm), frame);
-        round(
-            &pill,
-            HEIGHT / 2.0,
-            &NSColor::colorWithWhite_alpha(0.11, 0.94),
+        // The panel stretches its content view, and the glass its tint.
+        let glass = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+        glass.setMaterial(NSVisualEffectMaterial::HUDWindow);
+        glass.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        glass.setState(NSVisualEffectState::Active);
+        round(&glass, &NSColor::clearColor());
+        panel.setContentView(Some(&glass));
+        let tint = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        tint.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
-        let dot = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            NSRect::new(
-                NSPoint::new(PADDING, (HEIGHT - DOT) / 2.0),
-                NSSize::new(DOT, DOT),
-            ),
-        );
+        round(&tint, &NSColor::colorWithWhite_alpha(0.0, 0.62));
+        glass.addSubview(&tint);
+        let waveform = Waveform::new(PADDING, HEIGHT / 2.0);
+        if let Some(layer) = tint.layer() {
+            layer.addSublayer(&waveform.layer);
+        }
         let label = NSTextField::labelWithString(&NSString::new(), mtm);
         label.setFont(Some(&NSFont::systemFontOfSize(13.0)));
         label.setTextColor(Some(&NSColor::whiteColor()));
-        pill.addSubview(&dot);
-        pill.addSubview(&label);
-        panel.setContentView(Some(&pill));
+        tint.addSubview(&label);
         Overlay {
             panel,
-            dot,
+            waveform,
             label,
+            timer: None,
+            hooks,
             shown: 0,
         }
     }
 
-    /// Shows `status`. A message leaves by itself, through `expire`.
-    pub fn show(&mut self, status: &Status, expire: fn(u64)) {
+    /// Shows `status`. A message leaves by itself.
+    pub fn show(&mut self, status: &Status) {
         self.shown += 1;
+        if let Some(timer) = self.timer.take() {
+            timer.invalidate();
+        }
         match status {
             Status::Idle => self.panel.orderOut(None),
-            Status::Listening => self.present("Listening", &NSColor::systemRedColor()),
-            Status::Writing => self.present("Writing", &NSColor::systemGrayColor()),
+            Status::Listening => {
+                self.waveform.clear();
+                self.present(None);
+                self.start_timer();
+            }
+            // The last sound stays up for the moment it takes.
+            Status::Writing => self.present(None),
             Status::Message { text, beep } => {
-                self.present(text, &NSColor::systemOrangeColor());
+                self.present(Some(text));
                 if *beep {
                     NSBeep();
                 }
                 let shown = self.shown;
+                let expire = self.hooks.expire;
                 let when = DispatchTime::try_from(MESSAGE_TIME).unwrap_or(DispatchTime::NOW);
                 let _ = DispatchQueue::main().after(when, move || expire(shown));
             }
@@ -104,35 +140,60 @@ impl Overlay {
         }
     }
 
-    fn present(&self, text: &str, color: &NSColor) {
-        let mtm = self.panel.mtm();
-        round(&self.dot, DOT / 2.0, color);
-        self.label.setStringValue(&NSString::from_str(text));
-        self.label.sizeToFit();
-        let size = self.label.frame().size;
-        let left = PADDING + DOT + GAP;
-        self.label
-            .setFrameOrigin(NSPoint::new(left, (HEIGHT - size.height) / 2.0));
-        let width = (left + size.width + PADDING).ceil();
+    /// Adds the microphone's level to the waveform.
+    pub fn tick(&mut self) {
+        self.waveform.push(audio::level());
+    }
+
+    fn start_timer(&mut self) {
+        let tick = self.hooks.tick;
+        let block = RcBlock::new(move |_: NonNull<NSTimer>| tick());
+        // SAFETY: scheduled on the main run loop, so the block runs on the main thread.
+        self.timer = Some(unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(TICK, true, &block)
+        });
+    }
+
+    /// Brings the pill up around `text`, or around the waveform.
+    fn present(&self, text: Option<&str>) {
+        self.label.setHidden(text.is_none());
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.waveform.layer.setHidden(text.is_some());
+        CATransaction::commit();
+        let mut width = waveform::WIDTH;
+        if let Some(text) = text {
+            self.label.setStringValue(&NSString::from_str(text));
+            self.label.sizeToFit();
+            let size = self.label.frame().size;
+            let y = (HEIGHT - size.height) / 2.0;
+            self.label.setFrameOrigin(NSPoint::new(PADDING, y));
+            width = size.width;
+        }
+        let mut frame = pill_frame(width);
         // The main screen is the one with the keyboard focus.
-        if let Some(screen) = NSScreen::mainScreen(mtm) {
+        if let Some(screen) = NSScreen::mainScreen(self.panel.mtm()) {
             let area = screen.visibleFrame();
-            let x = area.origin.x + (area.size.width - width) / 2.0;
-            let frame = NSRect::new(
-                NSPoint::new(x.round(), area.origin.y + BOTTOM),
-                NSSize::new(width, HEIGHT),
-            );
+            let x = area.origin.x + (area.size.width - frame.size.width) / 2.0;
+            frame.origin = NSPoint::new(x.round(), area.origin.y + BOTTOM);
             self.panel.setFrame_display(frame, true);
         }
         self.panel.orderFrontRegardless();
     }
 }
 
-/// Gives `view` a filled, rounded background.
-fn round(view: &NSView, radius: f64, color: &NSColor) {
+/// The pill around content of `width`, at the origin.
+fn pill_frame(width: f64) -> NSRect {
+    let size = NSSize::new((width + 2.0 * PADDING).ceil(), HEIGHT);
+    NSRect::new(NSPoint::ZERO, size)
+}
+
+/// Gives `view` a filled background with round ends.
+fn round(view: &NSView, color: &NSColor) {
     view.setWantsLayer(true);
     if let Some(layer) = view.layer() {
-        layer.setCornerRadius(radius);
+        layer.setCornerRadius(HEIGHT / 2.0);
+        layer.setMasksToBounds(true);
         layer.setBackgroundColor(Some(&color.CGColor()));
     }
 }

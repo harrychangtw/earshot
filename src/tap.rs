@@ -60,6 +60,12 @@ fn input_of(ty: u32, key: u16, repeat: bool, flags: u64) -> Option<Input> {
     }
 }
 
+fn mouse_down() -> bool {
+    (0..3).any(|button| unsafe {
+        CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, button)
+    })
+}
+
 fn feed(input: Input, at: Instant) -> bool {
     let verdict = HOTKEY.with_borrow_mut(|h| h.feed(input));
     send(verdict.command, at);
@@ -101,7 +107,12 @@ extern "C" fn on_event(_: *mut c_void, ty: u32, event: CGEventRef, _: *mut c_voi
     if mark == OWN_EVENT {
         return event;
     }
-    match input_of(ty, key, repeat, flags) {
+    let input = match input_of(ty, key, repeat, flags) {
+        // Pressed in the middle of a drag, Option belongs to the drag.
+        Some(Input::TalkDown { .. }) if mouse_down() => Some(Input::TalkDown { chord: true }),
+        input => input,
+    };
+    match input {
         Some(input) if feed(input, at) => std::ptr::null_mut(),
         _ => event,
     }
