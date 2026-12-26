@@ -9,8 +9,9 @@ cd "$(dirname "$0")"
 cargo build --release --locked
 app=target/Earshot.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp bundle/Info.plist "$app/Contents/Info.plist"
+cp bundle/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp target/release/earshot "$app/Contents/MacOS/earshot"
 if [ -z "${EARSHOT_SIGN_ID:-}" ]; then
     echo "bundle.sh: EARSHOT_SIGN_ID is not set, signing ad hoc" >&2
