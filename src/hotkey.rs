@@ -1,19 +1,26 @@
-//! What the keys mean: hold right Option to talk, Esc to cancel, another key or a click to
-//! interrupt. Pure state, no macOS calls.
+//! What the keys mean: hold right Option to talk, hold right Option + Shift for a command, Esc
+//! to cancel, another key or a click to interrupt. Pure state, no macOS calls.
 
 /// Virtual key code of the right Option key.
 pub const RIGHT_OPTION: u16 = 61;
+/// Virtual key codes of the left and right Shift keys.
+pub const LEFT_SHIFT: u16 = 56;
+pub const RIGHT_SHIFT: u16 = 60;
 /// Virtual key code of Esc.
 pub const ESC: u16 = 53;
 
 /// A key event as the event tap saw it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
-    /// Right Option went down; `chord` when another modifier was already held.
+    /// Right Option went down; `chord` says which modifiers were already held.
     TalkDown {
-        chord: bool,
+        chord: Chord,
     },
     TalkUp,
+    /// A Shift key went down or up.
+    Shift {
+        down: bool,
+    },
     /// Any other key or modifier went down; `repeat` when it was held already.
     Down {
         key: u16,
@@ -24,10 +31,25 @@ pub enum Input {
     },
 }
 
+/// The modifiers already held when right Option goes down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chord {
+    /// Right Option alone: ordinary dictation.
+    None,
+    /// Right Option with only Shift: a voice command.
+    Shift,
+    /// Right Option with Control, Command or left Option: a shortcut, never a recording.
+    Other,
+}
+
 /// What the recorder should do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Start,
+    /// Right Option went down while Shift was already held: a command recording starts.
+    StartVoice,
+    /// Shift went down during plain dictation: the recording is now a command.
+    Upgrade,
     Finish,
     /// Another key or a click while talking: stop, but keep what was said.
     Interrupt,
@@ -42,95 +64,200 @@ pub struct Verdict {
     pub swallow: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Hold {
-    #[default]
-    Up,
-    /// Held and talking.
-    Talking,
-    /// Still held after Esc cancelled. The app saw nothing of it.
-    Spent,
-    /// Still held, as a modifier for other keys. The app saw those, so it must see the release.
-    Modifier,
+/// What the current hold is recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    Command,
 }
 
-/// Follows the talk key and Esc.
+/// Follows the talk keys, Shift and Esc.
 #[derive(Debug, Default)]
 pub struct Hotkey {
-    hold: Hold,
+    /// Right Option is down.
+    ro: bool,
+    /// Either Shift key is down.
+    shift: bool,
+    /// The app has not seen this right Option press, so its release is hidden too.
+    ro_hidden: bool,
+    /// The app has not seen this Shift press, so its release is hidden too.
+    shift_hidden: bool,
+    /// The recording in progress, if any.
+    recording: Option<Kind>,
+    /// A third key or click turned the hold into a modifier: releases pass through to the app.
+    modifier: bool,
     /// Esc's press was hidden, so its release must be too.
     esc_hidden: bool,
 }
 
 impl Hotkey {
-    /// Catches up after events were missed; `held` is whether the talk key is down now.
-    pub fn resync(&mut self, held: bool) -> Option<Command> {
+    /// Catches up after events were missed; `ro_held` and `shift_held` are whether the keys are
+    /// down now. Ends a recording whose key was released in the gap.
+    pub fn resync(&mut self, ro_held: bool, shift_held: bool) -> Option<Command> {
         self.esc_hidden = false;
-        if held {
-            None
-        } else {
-            self.feed(Input::TalkUp).command
+        let mut command = None;
+        if let Some(kind) = self.recording {
+            let lost = match kind {
+                Kind::Plain => !ro_held,
+                Kind::Command => !ro_held || !shift_held,
+            };
+            if lost {
+                self.recording = None;
+                command = Some(Command::Finish);
+            }
         }
+        self.ro = ro_held;
+        self.shift = shift_held;
+        // Only a key still down keeps its hidden release.
+        if !ro_held {
+            self.ro_hidden = false;
+        }
+        if !shift_held {
+            self.shift_hidden = false;
+        }
+        if !self.ro && !self.shift {
+            self.modifier = false;
+        }
+        command
     }
+
     pub fn feed(&mut self, input: Input) -> Verdict {
         match input {
             // With another modifier it is a shortcut, not talking.
-            Input::TalkDown { chord: true } => Verdict::default(),
-            Input::TalkDown { chord: false } => {
-                let start = self.hold == Hold::Up;
-                if start {
-                    self.hold = Hold::Talking;
+            Input::TalkDown {
+                chord: Chord::Other,
+            } => {
+                self.ro = true;
+                self.ro_hidden = false;
+                self.modifier = false;
+                Verdict::default()
+            }
+            Input::TalkDown { chord: Chord::None } => {
+                if self.ro {
+                    return Verdict {
+                        command: None,
+                        swallow: true,
+                    };
                 }
+                self.ro = true;
+                self.ro_hidden = true;
+                self.modifier = false;
+                self.recording = Some(Kind::Plain);
                 Verdict {
-                    command: start.then_some(Command::Start),
+                    command: Some(Command::Start),
+                    swallow: true,
+                }
+            }
+            Input::TalkDown {
+                chord: Chord::Shift,
+            } => {
+                if self.ro {
+                    return Verdict {
+                        command: None,
+                        swallow: true,
+                    };
+                }
+                self.ro = true;
+                self.ro_hidden = true;
+                self.shift = true;
+                self.modifier = false;
+                self.recording = Some(Kind::Command);
+                Verdict {
+                    command: Some(Command::StartVoice),
                     swallow: true,
                 }
             }
             Input::TalkUp => {
-                let was = std::mem::take(&mut self.hold);
-                Verdict {
-                    command: (was == Hold::Talking).then_some(Command::Finish),
-                    swallow: matches!(was, Hold::Talking | Hold::Spent),
+                if !self.ro {
+                    return Verdict::default();
                 }
+                self.ro = false;
+                let swallow = self.ro_hidden && !self.modifier;
+                self.ro_hidden = false;
+                let command = if self.recording.take().is_some() {
+                    Some(Command::Finish)
+                } else {
+                    None
+                };
+                if !self.ro && !self.shift {
+                    self.modifier = false;
+                }
+                Verdict { command, swallow }
             }
-            // An Esc held since before belongs to the app, which must see its release: it cancels
-            // like any other key below.
-            Input::Down {
-                key: ESC,
-                repeat: false,
-            } if self.hold == Hold::Talking => {
-                self.hold = Hold::Spent;
-                self.esc_hidden = true;
-                Verdict {
-                    command: Some(Command::Cancel),
-                    swallow: true,
+            Input::Shift { down: true } => {
+                if self.shift {
+                    return Verdict::default();
                 }
+                self.shift = true;
+                if self.recording == Some(Kind::Plain) && self.ro {
+                    // Right Option was held first: Shift makes the hold a command. The app never
+                    // saw Shift go down, so its release stays hidden too.
+                    self.recording = Some(Kind::Command);
+                    self.shift_hidden = true;
+                    return Verdict {
+                        command: Some(Command::Upgrade),
+                        swallow: true,
+                    };
+                }
+                // Shift went down before right Option: the app sees it, and the chord starts the
+                // recording. Any other case is an ordinary Shift press.
+                Verdict::default()
             }
-            Input::Down {
-                key: ESC,
-                repeat: true,
-            } if self.esc_hidden => Verdict {
-                command: None,
-                swallow: true,
-            },
-            // Right Option is being used as a modifier: let the key through and stop listening.
-            Input::Down { key, .. } => {
-                let talking = self.hold == Hold::Talking;
-                if self.hold != Hold::Up {
-                    self.hold = Hold::Modifier;
+            Input::Shift { down: false } => {
+                if !self.shift {
+                    return Verdict::default();
                 }
-                if key == ESC {
+                self.shift = false;
+                let swallow = self.shift_hidden && !self.modifier;
+                self.shift_hidden = false;
+                let command = if self.recording == Some(Kind::Command) {
+                    self.recording = None;
+                    Some(Command::Finish)
+                } else {
+                    None
+                };
+                if !self.ro && !self.shift {
+                    self.modifier = false;
+                }
+                Verdict { command, swallow }
+            }
+            Input::Down { key, repeat } => {
+                if key == ESC && repeat && self.esc_hidden {
+                    return Verdict {
+                        command: None,
+                        swallow: true,
+                    };
+                }
+                if key == ESC && !repeat {
                     // A fresh press: whatever was hidden before is over.
                     self.esc_hidden = false;
                 }
-                Verdict {
-                    command: talking.then_some(if key == ESC {
-                        Command::Cancel
-                    } else {
-                        Command::Interrupt
-                    }),
-                    swallow: false,
+                if let Some(_kind) = self.recording.take() {
+                    if key == ESC && !repeat {
+                        self.esc_hidden = true;
+                        return Verdict {
+                            command: Some(Command::Cancel),
+                            swallow: true,
+                        };
+                    }
+                    // Right Option is being used as a modifier: let the key through and stop
+                    // listening. Repeats of an Esc held since before also cancel.
+                    self.modifier = true;
+                    return Verdict {
+                        command: Some(if key == ESC {
+                            Command::Cancel
+                        } else {
+                            Command::Interrupt
+                        }),
+                        swallow: false,
+                    };
                 }
+                // Held keys after a cancel, or already a modifier: a fresh key turns the hold
+                // into an ordinary modifier, so its releases pass through.
+                if self.ro || self.shift {
+                    self.modifier = true;
+                }
+                Verdict::default()
             }
             Input::Up { key: ESC } => Verdict {
                 command: None,
@@ -162,12 +289,22 @@ mod tests {
         Input::Down { key, repeat: false }
     }
 
+    fn shift(down: bool) -> Input {
+        Input::Shift { down }
+    }
+
     const ESC_REPEAT: Input = Input::Down {
         key: ESC,
         repeat: true,
     };
 
-    const DOWN: Input = Input::TalkDown { chord: false };
+    const DOWN: Input = Input::TalkDown { chord: Chord::None };
+    const CHORD_SHIFT: Input = Input::TalkDown {
+        chord: Chord::Shift,
+    };
+    const CHORD_OTHER: Input = Input::TalkDown {
+        chord: Chord::Other,
+    };
 
     #[test]
     fn hold_and_release_is_hidden_from_the_app() {
@@ -252,8 +389,16 @@ mod tests {
     #[test]
     fn a_chord_never_starts() {
         assert_eq!(
-            run(&[Input::TalkDown { chord: true }, Input::TalkUp]),
+            run(&[CHORD_OTHER, Input::TalkUp]),
             [(None, false), (None, false)]
+        );
+    }
+
+    #[test]
+    fn shift_with_another_modifier_is_still_a_chord() {
+        assert_eq!(
+            run(&[shift(true), CHORD_OTHER, shift(false), Input::TalkUp]),
+            [(None, false), (None, false), (None, false), (None, false),]
         );
     }
 
@@ -279,14 +424,156 @@ mod tests {
     }
 
     #[test]
+    fn shift_first_starts_a_command_when_right_option_goes_down() {
+        // Releasing Shift finishes; right Option's hidden release is swallowed.
+        assert_eq!(
+            run(&[shift(true), CHORD_SHIFT, shift(false), Input::TalkUp]),
+            [
+                (None, false),
+                (Some(Command::StartVoice), true),
+                (Some(Command::Finish), false),
+                (None, true),
+            ]
+        );
+        // Releasing right Option finishes; Shift's release passes because the app saw its press.
+        assert_eq!(
+            run(&[shift(true), CHORD_SHIFT, Input::TalkUp, shift(false)]),
+            [
+                (None, false),
+                (Some(Command::StartVoice), true),
+                (Some(Command::Finish), true),
+                (None, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn shift_during_plain_dictation_upgrades_it_to_a_command() {
+        // Releasing right Option finishes; the hidden Shift release is swallowed afterwards.
+        assert_eq!(
+            run(&[DOWN, shift(true), Input::TalkUp, shift(false)]),
+            [
+                (Some(Command::Start), true),
+                (Some(Command::Upgrade), true),
+                (Some(Command::Finish), true),
+                (None, true),
+            ]
+        );
+        // Releasing Shift finishes; right Option's hidden release is swallowed afterwards.
+        assert_eq!(
+            run(&[DOWN, shift(true), shift(false), Input::TalkUp]),
+            [
+                (Some(Command::Start), true),
+                (Some(Command::Upgrade), true),
+                (Some(Command::Finish), true),
+                (None, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_third_key_in_a_command_interrupts_and_releases_pass() {
+        assert_eq!(
+            run(&[
+                DOWN,
+                shift(true),
+                down(V),
+                Input::Up { key: V },
+                shift(false),
+                Input::TalkUp
+            ]),
+            [
+                (Some(Command::Start), true),
+                (Some(Command::Upgrade), true),
+                (Some(Command::Interrupt), false),
+                (None, false),
+                (None, false),
+                (None, false),
+            ]
+        );
+        assert_eq!(
+            run(&[
+                shift(true),
+                CHORD_SHIFT,
+                down(MOUSE),
+                Input::TalkUp,
+                shift(false)
+            ]),
+            [
+                (None, false),
+                (Some(Command::StartVoice), true),
+                (Some(Command::Interrupt), false),
+                (None, false),
+                (None, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn esc_cancels_a_command_and_hides_both_keys() {
+        assert_eq!(
+            run(&[
+                DOWN,
+                shift(true),
+                down(ESC),
+                ESC_REPEAT,
+                Input::Up { key: ESC },
+                shift(false),
+                Input::TalkUp,
+            ]),
+            [
+                (Some(Command::Start), true),
+                (Some(Command::Upgrade), true),
+                (Some(Command::Cancel), true),
+                (None, true),
+                (None, true),
+                (None, true),
+                (None, true),
+            ]
+        );
+        // Shift went down first, so the app saw it and must see its release too.
+        assert_eq!(
+            run(&[
+                shift(true),
+                CHORD_SHIFT,
+                down(ESC),
+                Input::Up { key: ESC },
+                Input::TalkUp,
+                shift(false),
+            ]),
+            [
+                (None, false),
+                (Some(Command::StartVoice), true),
+                (Some(Command::Cancel), true),
+                (None, true),
+                (None, true),
+                (None, false),
+            ]
+        );
+    }
+
+    #[test]
     fn resync_ends_a_missed_release_and_forgets_esc() {
         let mut hotkey = Hotkey::default();
         hotkey.feed(DOWN);
-        assert_eq!(hotkey.resync(true), None);
-        assert_eq!(hotkey.resync(false), Some(Command::Finish));
+        assert_eq!(hotkey.resync(true, false), None);
+        assert_eq!(hotkey.resync(false, false), Some(Command::Finish));
         hotkey.feed(DOWN);
         hotkey.feed(down(ESC));
-        assert_eq!(hotkey.resync(false), None);
+        assert_eq!(hotkey.resync(false, false), None);
         assert!(!hotkey.feed(down(ESC)).swallow);
+    }
+
+    #[test]
+    fn resync_ends_a_command_when_either_key_is_missing() {
+        let mut hotkey = Hotkey::default();
+        hotkey.feed(shift(true));
+        hotkey.feed(CHORD_SHIFT);
+        assert_eq!(hotkey.resync(true, true), None);
+        assert_eq!(hotkey.resync(true, false), Some(Command::Finish));
+        let mut hotkey = Hotkey::default();
+        hotkey.feed(DOWN);
+        hotkey.feed(shift(true));
+        assert_eq!(hotkey.resync(false, true), Some(Command::Finish));
     }
 }
