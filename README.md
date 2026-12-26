@@ -18,23 +18,57 @@ cursor of whatever app has the keyboard. Nothing is sent anywhere, and Enter is 
 
 English only. Needs an Apple silicon Mac with macOS 14 or later.
 
-## Build and run
+## Build and install
 
-Needs Rust and CMake.
+Needs Rust 1.88 or later, CMake and Xcode Command Line Tools.
 
 ```sh
-./bundle.sh                                              # makes target/Earshot.app
-target/Earshot.app/Contents/MacOS/earshot download       # the model, once, 574 MB
-open target/Earshot.app
+./bundle.sh                                                  # makes target/Earshot.app
+cp -R target/Earshot.app /Applications/
+/Applications/Earshot.app/Contents/MacOS/earshot download    # the model, once, 574 MB
+open /Applications/Earshot.app
 ```
+
+`bundle.sh` builds a release binary and signs the app ad hoc unless `EARSHOT_SIGN_ID` names a
+code-signing certificate in your login keychain, such as one made in Keychain Access or an Apple
+Development certificate:
+
+```sh
+EARSHOT_SIGN_ID="Earshot Local Dev" ./bundle.sh
+```
+
+With a certificate macOS keeps the app's permissions across rebuilds; without one it asks for them
+again after every build.
 
 macOS asks for two permissions, both under System Settings > Privacy & Security:
 
 - **Microphone**, to hear you.
 - **Accessibility**, to see the talk key and press Cmd+V.
 
-Set `EARSHOT_SIGN_ID` to a code-signing certificate before `bundle.sh`, or macOS asks again after
-every build. The menu-bar microphone has "Start at login", off by default, and Quit.
+The menu-bar microphone has "Copy last dictation" when text could not be typed, "Start at login",
+off by default, and Quit. Turn "Start at login" on once the app is in the place you will keep it.
+
+## Update
+
+Quit Earshot from the menu-bar microphone, check out or pull the new version, run `./bundle.sh`,
+then replace the installed copy and open it:
+
+```sh
+rm -rf /Applications/Earshot.app && cp -R target/Earshot.app /Applications/
+open /Applications/Earshot.app
+```
+
+The model and your settings live outside the app and stay. Run `earshot download` again only if
+the model is missing or has changed; it skips a file that already matches its SHA-256. With
+`EARSHOT_SIGN_ID` set, the Microphone and Accessibility grants carry over to the new build.
+
+## Remove
+
+1. In the menu-bar microphone, turn "Start at login" off, then choose Quit.
+2. Delete `/Applications/Earshot.app`.
+3. Delete `~/Library/Application Support/earshot` (the model) and, if you made one,
+   `~/.config/earshot/config.toml`.
+4. Remove Earshot from Microphone and Accessibility under System Settings > Privacy & Security.
 
 ## Settings
 
@@ -45,8 +79,9 @@ model stays in memory.
 ## Model
 
 Whisper large-v3-turbo, 5-bit, through whisper.cpp on the GPU. `earshot download` fetches it from a
-pinned address, checks its SHA-256 and puts it in `~/Library/Application Support/earshot`. That
-command is the only one that uses the network.
+pinned revision on Hugging Face, checks its SHA-256 and puts it in
+`~/Library/Application Support/earshot`. That command is the only one that uses the network;
+dictation and the commands below run entirely on this Mac.
 
 ## Commands
 
@@ -54,6 +89,8 @@ command is the only one that uses the network.
 earshot transcribe FILE.wav...   # 16 kHz mono 16-bit: name, milliseconds, text
 earshot bench FILE.wav [RUNS]    # release to inserted text, in a window of its own
 ```
+
+Both need the model downloaded; `bench` also needs Accessibility.
 
 ## Licence
 
