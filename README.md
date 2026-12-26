@@ -24,7 +24,7 @@ Needs Rust 1.88 or later, CMake and Xcode Command Line Tools.
 
 ```sh
 ./bundle.sh                                                  # makes target/Earshot.app
-cp -R target/Earshot.app /Applications/
+rm -rf /Applications/Earshot.app && cp -R target/Earshot.app /Applications/
 /Applications/Earshot.app/Contents/MacOS/earshot download    # the model, once, 574 MB
 open /Applications/Earshot.app
 ```
@@ -45,8 +45,9 @@ macOS asks for two permissions, both under System Settings > Privacy & Security:
 - **Microphone**, to hear you.
 - **Accessibility**, to see the talk key and press Cmd+V.
 
-The menu-bar microphone has "Copy last dictation" when text could not be typed, "Start at login",
-off by default, and Quit. Turn "Start at login" on once the app is in the place you will keep it.
+The menu-bar microphone has "Copy last dictation" when a transcript was not typed because the app
+changed or typing was protected, "Start at login", off by default, and "Quit Earshot". Turn "Start
+at login" on once the app is in the place you will keep it.
 
 ## Update
 
@@ -59,12 +60,13 @@ open /Applications/Earshot.app
 ```
 
 The model and your settings live outside the app and stay. Run `earshot download` again only if
-the model is missing or has changed; it skips a file that already matches its SHA-256. With
-`EARSHOT_SIGN_ID` set, the Microphone and Accessibility grants carry over to the new build.
+the model is missing or has changed; it skips a file that already matches its SHA-256. With the
+same `EARSHOT_SIGN_ID` certificate as the last build, the Microphone and Accessibility grants
+carry over to the new build.
 
 ## Remove
 
-1. In the menu-bar microphone, turn "Start at login" off, then choose Quit.
+1. In the menu-bar microphone, turn "Start at login" off, then choose "Quit Earshot".
 2. Delete `/Applications/Earshot.app`.
 3. Delete `~/Library/Application Support/earshot` (the model) and, if you made one,
    `~/.config/earshot/config.toml`.
@@ -90,7 +92,8 @@ earshot transcribe FILE.wav...   # 16 kHz mono 16-bit: name, milliseconds, text
 earshot bench FILE.wav [RUNS]    # release to inserted text, in a window of its own
 ```
 
-Both need the model downloaded; `bench` also needs Accessibility.
+Both need the model downloaded; `bench` pastes into its window, so the terminal app you run it
+from needs Accessibility too.
 
 ## Licence
 
