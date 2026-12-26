@@ -44,9 +44,8 @@ impl Index {
                     path: canonical(root.clone()),
                     aliases: Vec::new(),
                 });
-            } else {
-                collect(root, 0, &mut folders);
             }
+            collect(root, 0, &mut folders);
         }
         folders.sort_by(|a, b| a.path.cmp(&b.path));
         folders.dedup_by(|a, b| a.path == b.path);
@@ -367,17 +366,21 @@ mod tests {
     }
 
     #[test]
-    fn a_project_root_is_indexed_itself() {
+    fn a_project_root_is_indexed_and_its_children_are_still_scanned() {
         let temp = Temp::new();
         write(&temp.0.join("README.md"), "# Root\n\nA project root.\n");
-        write(&temp.0.join("nested/README.md"), "# Nested\n\nNot here.\n");
+        write(
+            &temp.0.join("nested/README.md"),
+            "# Nested\n\nA child project.\n",
+        );
         let index = Index::scan(std::slice::from_ref(&temp.0), &BTreeMap::new());
-        assert_eq!(index.folders.len(), 1, "{:?}", index.folders);
-        assert_eq!(index.folders[0].description, "A project root.");
+        assert_eq!(index.folders.len(), 2, "{:?}", index.folders);
+        let root = temp.0.canonicalize().unwrap();
+        let found = index.folders.iter().find(|f| f.path == root).unwrap();
+        assert_eq!(found.description, "A project root.");
         assert_eq!(
-            index.folders[0].path,
-            temp.0.canonicalize().unwrap(),
-            "the root itself is the folder"
+            index.resolve("nested").unwrap().description,
+            "A child project."
         );
     }
 

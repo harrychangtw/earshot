@@ -58,7 +58,8 @@ impl Index {
         let spaced = lower.split_whitespace().collect::<Vec<_>>().join(" ");
         let query_path = query.starts_with('/') || query.starts_with('~');
         let expanded = query_path.then(|| canonical(expand(query)));
-        let mut hits: Vec<usize> = Vec::new();
+        let mut title_hits: Vec<usize> = Vec::new();
+        let mut file_hits: Vec<usize> = Vec::new();
         for (i, script) in self.scripts.iter().enumerate() {
             let title = script.title.to_lowercase();
             let stem = script
@@ -73,16 +74,23 @@ impl Index {
                 .and_then(|name| name.to_str())
                 .unwrap_or_default()
                 .to_lowercase();
-            let hit = title == lower
-                || title.replace('-', " ") == spaced
-                || stem == lower
+            if title == lower || title.replace('-', " ") == spaced {
+                title_hits.push(i);
+            }
+            if stem == lower
                 || stem.replace('-', " ") == spaced
                 || file == lower
-                || expanded.as_ref().is_some_and(|path| *path == script.path);
-            if hit {
-                hits.push(i);
+                || expanded.as_ref().is_some_and(|path| *path == script.path)
+            {
+                file_hits.push(i);
             }
         }
+        // A title is the spoken name; it wins over another script's file name.
+        let hits = if title_hits.is_empty() {
+            file_hits
+        } else {
+            title_hits
+        };
         match hits.as_slice() {
             [only] => Ok(&self.scripts[*only]),
             [] => Err(ResolveError::NotFound),
@@ -346,6 +354,23 @@ mod tests {
         );
         assert_eq!(index.resolve(""), Err(ResolveError::NotFound));
         assert_eq!(index.resolve("nothing"), Err(ResolveError::NotFound));
+    }
+
+    #[test]
+    fn a_title_wins_over_another_scripts_file_name() {
+        let temp = fixture();
+        write(
+            &temp.0.join("other/raycast/word count.sh"),
+            "#!/bin/bash\n# @raycast.schemaVersion 1\n# @raycast.title Email Triage\n",
+            true,
+        );
+        let index = Index::scan(std::slice::from_ref(&temp.0));
+        assert_eq!(index.scripts.len(), 3, "{:?}", index.scripts);
+        assert_eq!(index.resolve("Word Count").unwrap().title, "Word Count");
+        assert_eq!(
+            index.resolve("word count.sh").unwrap().title,
+            "Email Triage"
+        );
     }
 
     #[test]

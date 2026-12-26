@@ -72,6 +72,8 @@ enum Anim {
         offset: f64,
         /// The width the capsule had when the exit began.
         from: f64,
+        /// The exit started from a text label with no dash showing yet.
+        label: bool,
     },
 }
 
@@ -322,6 +324,7 @@ impl Overlay {
                 start,
                 offset,
                 from,
+                label,
             } => {
                 let t = start.elapsed().as_secs_f64();
                 let width = motion::exit_width_from(t, from);
@@ -333,7 +336,7 @@ impl Overlay {
                     HEIGHT / 2.0,
                     motion::line_width(t) * scale,
                     motion::line_height(t) * scale,
-                    motion::exit_alpha(t),
+                    motion::exit_line_alpha(t, label),
                 );
                 let alpha = motion::exit_alpha(t);
                 motion::set_alpha(&self.glass, alpha);
@@ -348,6 +351,7 @@ impl Overlay {
     /// Begins the exit from the contracted capsule, with the dash where its glide left it.
     fn start_exit(&mut self, now: Instant) {
         self.label.setHidden(true);
+        let label = matches!(self.anim, Anim::Still);
         let (offset, from) = match self.anim {
             Anim::Process { start, from, .. } => {
                 let t = start.elapsed().as_secs_f64();
@@ -367,6 +371,7 @@ impl Overlay {
             start: now,
             offset,
             from,
+            label,
         };
         self.motion_tick();
         self.start_motion_timer();

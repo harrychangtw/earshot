@@ -96,15 +96,20 @@ impl Hotkey {
     pub fn resync(&mut self, ro_held: bool, shift_held: bool) -> Option<Command> {
         self.esc_hidden = false;
         let mut command = None;
-        if let Some(kind) = self.recording {
-            let lost = match kind {
-                Kind::Plain => !ro_held,
-                Kind::Command => !ro_held || !shift_held,
-            };
-            if lost {
+        match self.recording {
+            Some(Kind::Plain) if !ro_held => {
                 self.recording = None;
                 command = Some(Command::Finish);
             }
+            Some(Kind::Plain) if shift_held => {
+                self.recording = Some(Kind::Command);
+                command = Some(Command::Upgrade);
+            }
+            Some(Kind::Command) if !ro_held || !shift_held => {
+                self.recording = None;
+                command = Some(Command::Finish);
+            }
+            _ => {}
         }
         self.ro = ro_held;
         self.shift = shift_held;
@@ -562,6 +567,14 @@ mod tests {
         hotkey.feed(down(ESC));
         assert_eq!(hotkey.resync(false, false), None);
         assert!(!hotkey.feed(down(ESC)).swallow);
+    }
+
+    #[test]
+    fn resync_turns_a_plain_recording_into_a_command_when_shift_is_held() {
+        let mut hotkey = Hotkey::default();
+        hotkey.feed(DOWN);
+        assert_eq!(hotkey.resync(true, true), Some(Command::Upgrade));
+        assert_eq!(hotkey.resync(true, false), Some(Command::Finish));
     }
 
     #[test]

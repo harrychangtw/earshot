@@ -35,7 +35,7 @@ pub fn route(
     transcript: &str,
 ) -> Result<Vec<ToolCall>, Error> {
     let agent = ureq::AgentBuilder::new()
-        .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
+        .redirects(0)
         .timeout(config.timeout())
         .build();
     let url = format!("{}/chat/completions", config.endpoint.trim_end_matches('/'));
@@ -47,6 +47,10 @@ pub fn route(
         .send_string(&body);
     match response {
         Ok(response) => {
+            let status = response.status();
+            if !(200..300).contains(&status) {
+                return Err(Error::Refused(status));
+            }
             let text = response
                 .into_string()
                 .map_err(|e| Error::BadResponse(e.to_string()))?;
@@ -382,20 +386,9 @@ mod tests {
     }
 
     #[test]
-    fn a_redirect_does_not_forward_the_key() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target = listener.local_addr().unwrap();
-        let target_handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let request = read_request(&mut stream);
-            let body = r#"{"choices":[]}"#;
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(reply.as_bytes()).unwrap();
-            request
-        });
+    fn a_redirect_is_refused_and_not_followed() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = target_listener.local_addr().unwrap();
         let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let redirect_addr = redirect_listener.local_addr().unwrap();
         let redirect_handle = std::thread::spawn(move || {
@@ -408,12 +401,12 @@ mod tests {
         });
         let endpoint = format!("http://{redirect_addr}/v1");
         let calls = route(&config(&endpoint), "secret-key", &index(), &scripts(), "hi");
-        let forwarded = target_handle.join().unwrap();
         redirect_handle.join().unwrap();
-        assert_eq!(calls, Ok(Vec::new()), "a redirect still answers the call");
+        assert_eq!(calls, Err(Error::Refused(302)));
+        target_listener.set_nonblocking(true).unwrap();
         assert!(
-            !forwarded.to_ascii_lowercase().contains("authorization"),
-            "the key must not follow a redirect: {forwarded}"
+            target_listener.accept().is_err(),
+            "nothing may follow the redirect to another host"
         );
     }
 

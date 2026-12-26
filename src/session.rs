@@ -268,7 +268,13 @@ impl<S: Stage> Session<S> {
     /// A plain transcript landed, with the last held one's `Done` now delivered.
     fn plain_done(&mut self, result: Result<(), Problem>, copied: bool) {
         if matches!(self.run, Some(CommandRun::Running(id)) if id == self.id) {
-            // The command for this recording is still under way: keep the pill for it.
+            // The command for this recording is still under way: keep the pill for it, but
+            // never hide a failure or a copied-only notice from the user.
+            match result {
+                Err(problem) => self.report(&problem),
+                Ok(()) if copied || self.capped => self.show_plain_ok(copied),
+                Ok(()) => {}
+            }
             return;
         }
         if matches!(self.run, Some(CommandRun::Landed(id, _)) if id == self.id) {
@@ -278,16 +284,24 @@ impl<S: Stage> Session<S> {
             return;
         }
         match result {
-            Ok(()) if self.capped => self.stage.show(Status::Message {
+            Ok(()) => self.show_plain_ok(copied),
+            Err(problem) => self.report(&problem),
+        }
+    }
+
+    fn show_plain_ok(&mut self, copied: bool) {
+        if self.capped {
+            self.stage.show(Status::Message {
                 text: "Stopped at 60 seconds, the longest recording".into(),
                 beep: false,
-            }),
-            Ok(()) if copied => self.stage.show(Status::Message {
+            });
+        } else if copied {
+            self.stage.show(Status::Message {
                 text: "Copied to clipboard".into(),
                 beep: false,
-            }),
-            Ok(()) => self.stage.show(Status::Done),
-            Err(problem) => self.report(&problem),
+            });
+        } else {
+            self.stage.show(Status::Done);
         }
     }
 
@@ -627,6 +641,18 @@ mod tests {
             s.stage.shown.iter().filter(|s| **s == Status::Done).count(),
             1
         );
+    }
+
+    #[test]
+    fn a_plain_failure_is_reported_while_a_command_runs() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        let problem = Problem::SecureInput;
+        s.on(Event::Done(Err(problem.clone())));
+        assert_eq!(s.stage.shown.last(), Some(&message(problem)));
     }
 
     #[test]

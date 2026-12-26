@@ -102,26 +102,42 @@ impl Catalog {
         }
     }
 
-    fn refresh(&mut self, config: &Commands) {
-        if self.scanned.elapsed() >= INDEX_TTL {
-            *self = Catalog::scan(config);
-        }
+    fn stale(&self) -> bool {
+        self.scanned.elapsed() >= INDEX_TTL
     }
 }
 
 /// Starts the command worker. It reads its settings and key for each command.
 /// `latest` holds the number of the newest recording the session started; a command stops
-/// before doing anything once a newer recording has taken the keyboard.
+/// before doing anything once a newer recording has taken the keyboard. The indexes are scanned
+/// on the first command and refreshed in the background once they are old, so no command waits
+/// for the scan.
 pub fn spawn(config: Commands, events: Sender<Event>, latest: Arc<AtomicU64>) -> Sender<Request> {
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("earshot-commands".into())
         .spawn(move || {
             let launcher = System::new(&config);
-            let mut catalog = Catalog::scan(&config);
+            let (fresh_tx, fresh_rx) = channel();
+            let mut catalog: Option<Catalog> = None;
+            let mut refreshing = false;
             for request in rx {
-                catalog.refresh(&config);
-                handle(&config, &launcher, &catalog, &events, &latest, request);
+                while let Ok(fresh) = fresh_rx.try_recv() {
+                    catalog = Some(fresh);
+                    refreshing = false;
+                }
+                let current = catalog.get_or_insert_with(|| Catalog::scan(&config));
+                handle(&config, &launcher, current, &events, &latest, request);
+                if catalog.as_ref().is_some_and(Catalog::stale) && !refreshing {
+                    let tx = fresh_tx.clone();
+                    let config = config.clone();
+                    refreshing = std::thread::Builder::new()
+                        .name("earshot-index-refresh".into())
+                        .spawn(move || {
+                            let _ = tx.send(Catalog::scan(&config));
+                        })
+                        .is_ok();
+                }
             }
         })
         .expect("a thread");

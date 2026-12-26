@@ -194,6 +194,16 @@ pub fn exit_alpha(seconds: f64) -> f64 {
     }
 }
 
+/// The dash's opacity during the exit. A command's label has no dash on screen yet, so the dash
+/// fades in as it narrows into the dot instead of popping up at full size.
+pub fn exit_line_alpha(seconds: f64, from_label: bool) -> f64 {
+    if from_label {
+        exit_alpha(seconds) * ease_out(seconds / GATHER)
+    } else {
+        exit_alpha(seconds)
+    }
+}
+
 /// The short glowing dash that glides across the capsule while transcribing and narrows into
 /// the dot at the end.
 pub struct Line {
@@ -408,5 +418,9 @@ mod tests {
         assert_eq!(exit_alpha(0.0), 1.0);
         assert_eq!(exit_alpha(GATHER + BLOB_HOLD), 1.0);
         assert!(exit_alpha(EXIT).abs() < 1e-9);
+        // A label's exit has no dash on screen at first; it fades in as it narrows.
+        assert_eq!(exit_line_alpha(0.0, false), 1.0);
+        assert_eq!(exit_line_alpha(0.0, true), 0.0);
+        assert!((exit_line_alpha(GATHER, true) - 1.0).abs() < 1e-9);
     }
 }
