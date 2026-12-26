@@ -227,6 +227,11 @@ impl Hotkey {
                 Verdict { command, swallow }
             }
             Input::Down { key, repeat } => {
+                if !repeat && (key == LEFT_SHIFT || key == RIGHT_SHIFT) {
+                    // This Shift event belongs to another shortcut, not a plain Shift hold.
+                    self.shift = false;
+                    self.shift_hidden = false;
+                }
                 if key == ESC && repeat && self.esc_hidden {
                     return Verdict {
                         command: None,
@@ -450,6 +455,17 @@ mod tests {
                 (None, false),
             ]
         );
+    }
+
+    #[test]
+    fn a_shift_used_in_another_shortcut_does_not_stay_held() {
+        let cmd: u16 = 55;
+        let mut hotkey = Hotkey::default();
+        assert_eq!(hotkey.feed(shift(true)).command, None);
+        assert_eq!(hotkey.feed(down(cmd)).command, None);
+        assert_eq!(hotkey.feed(down(LEFT_SHIFT)).command, None);
+        assert_eq!(hotkey.feed(DOWN).command, Some(Command::Start));
+        assert_eq!(hotkey.feed(shift(true)).command, Some(Command::Upgrade));
     }
 
     #[test]

@@ -107,6 +107,7 @@ back as tool calls that Earshot runs.
   `@raycast.title` header. Earshot reads each script's title, description and declared arguments
   (`@raycast.argument1` to `3`), gives the list to the router, and starts the script in the
   background with the spoken arguments, in the script's own folder. Script output is not shown.
+  Scripts run untimed; Earshot does not stop a script that keeps running.
 - One utterance may produce several actions; they run in order.
 - If the model returns no clear action, or the request fails (no network, timeout, missing key), the
   folder or script is not a unique match, or the arguments are unusable (including an argument or

@@ -35,11 +35,15 @@ impl Index {
     pub fn scan(roots: &[PathBuf], aliases: &BTreeMap<String, String>) -> Index {
         let mut folders = Vec::new();
         for root in roots {
+            let Ok(meta) = std::fs::symlink_metadata(root) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             let name = root.file_name().and_then(|name| name.to_str());
             let skipped = name.is_some_and(|name| name.starts_with('.') || name.ends_with("-wt"));
-            let root_dir = std::fs::symlink_metadata(root)
-                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
-            if !skipped && root_dir && is_project(root) {
+            if !skipped && meta.is_dir() && is_project(root) {
                 folders.push(Folder {
                     name: name.unwrap_or_default().to_owned(),
                     description: describe(root),
@@ -411,6 +415,8 @@ mod tests {
             "{:?}",
             index.folders
         );
+        let from_link = Index::scan(&[temp.0.join("linked-project")], &BTreeMap::new());
+        assert!(from_link.folders.is_empty(), "{:?}", from_link.folders);
     }
 
     #[test]

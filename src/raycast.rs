@@ -176,7 +176,28 @@ fn read_script(path: &Path) -> Option<Script> {
         return None;
     }
     let text = String::from_utf8_lossy(&bytes);
-    metadata(&text, path)
+    metadata(&header(&text), path)
+}
+
+/// The leading comment block of a script, where its Raycast metadata lives.
+fn header(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("--")
+        {
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// Reads the `@raycast.*` comment lines at the top of a script. A script without a schema
@@ -400,6 +421,19 @@ mod tests {
         let index = Index::scan(std::slice::from_ref(&temp.0));
         let script = index.resolve("Long Header").unwrap();
         assert_eq!(script.description, "Found past 4 KiB.");
+    }
+
+    #[test]
+    fn markers_in_the_body_are_not_read() {
+        let temp = fixture();
+        write(
+            &temp.0.join("scripts/raycast/helper.sh"),
+            "#!/bin/sh\necho hi\n# @raycast.schemaVersion 1\n# @raycast.title Fake Title\n",
+            true,
+        );
+        let index = Index::scan(std::slice::from_ref(&temp.0));
+        assert_eq!(index.resolve("Fake Title"), Err(ResolveError::NotFound));
+        assert_eq!(index.scripts.len(), 2, "{:?}", index.scripts);
     }
 
     #[test]

@@ -27,8 +27,12 @@ const LANDING_PAUSE: Duration = Duration::from_millis(650);
 const STATUS_TEXT: usize = 44;
 /// How long scanned project and Raycast indexes are kept before a fresh scan.
 const INDEX_TTL: Duration = Duration::from_secs(300);
-/// How long `open` may take to hand back control.
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the first command waits for an index scan already under way.
+const WARM_WAIT: Duration = Duration::from_secs(2);
+/// How long a scan may run before another attempt is allowed.
+const SCAN_GRACE: Duration = Duration::from_secs(30);
+/// How long an app launch may take to hand back control.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A transcribed command to route and carry out.
 pub struct Request {
@@ -115,15 +119,26 @@ impl Catalog {
     fn stale(&self) -> bool {
         self.scanned.elapsed() >= INDEX_TTL
     }
+
+    fn empty() -> Catalog {
+        Catalog {
+            index: Index::default(),
+            scripts: raycast::Index::default(),
+            scanned: Instant::now(),
+        }
+    }
 }
 
-fn start_scan(config: &Commands, fresh_tx: &Sender<Catalog>) -> bool {
+fn start_scan(config: &Commands, fresh_tx: &Sender<Result<Catalog, ()>>) -> bool {
     let tx = fresh_tx.clone();
     let config = config.clone();
     std::thread::Builder::new()
         .name("earshot-index-refresh".into())
         .spawn(move || {
-            let _ = tx.send(Catalog::scan(&config));
+            let scanned =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Catalog::scan(&config)))
+                    .map_err(|_| ());
+            let _ = tx.send(scanned);
         })
         .is_ok()
 }
@@ -132,7 +147,7 @@ fn start_scan(config: &Commands, fresh_tx: &Sender<Catalog>) -> bool {
 /// `latest` holds the number of the newest recording the session started; a command stops
 /// before doing anything once a newer recording has taken the keyboard. The indexes are warmed
 /// in the background when the command key goes down and refreshed once they are old, so a
-/// command does not wait for the scan.
+/// command rarely waits for the scan.
 pub fn spawn(config: Commands, events: Sender<Event>, latest: Arc<AtomicU64>) -> Sender<Job> {
     let (tx, rx) = channel();
     std::thread::Builder::new()
@@ -141,28 +156,43 @@ pub fn spawn(config: Commands, events: Sender<Event>, latest: Arc<AtomicU64>) ->
             let launcher = System::new(&config);
             let (fresh_tx, fresh_rx) = channel();
             let mut catalog: Option<Catalog> = None;
-            let mut refreshing = false;
+            let mut refreshing: Option<Instant> = None;
             for job in rx {
                 while let Ok(fresh) = fresh_rx.try_recv() {
-                    catalog = Some(fresh);
-                    refreshing = false;
+                    refreshing = None;
+                    if let Ok(fresh) = fresh {
+                        catalog = Some(fresh);
+                    }
+                }
+                if refreshing.is_some_and(|started| started.elapsed() >= SCAN_GRACE) {
+                    refreshing = None;
                 }
                 match job {
                     Job::Warm => {
-                        if !refreshing && catalog.as_ref().is_none_or(Catalog::stale) {
-                            refreshing = start_scan(&config, &fresh_tx);
+                        if refreshing.is_none()
+                            && catalog.as_ref().is_none_or(Catalog::stale)
+                            && start_scan(&config, &fresh_tx)
+                        {
+                            refreshing = Some(Instant::now());
                         }
                     }
                     Job::Route(request) => {
                         if catalog.is_none() {
-                            if refreshing
-                                && let Ok(fresh) = fresh_rx.recv_timeout(Duration::from_secs(2))
-                            {
-                                catalog = Some(fresh);
+                            if refreshing.is_none() && start_scan(&config, &fresh_tx) {
+                                refreshing = Some(Instant::now());
                             }
-                            refreshing = false;
-                            if catalog.is_none() {
-                                catalog = Some(Catalog::scan(&config));
+                            if refreshing.is_some() {
+                                match fresh_rx.recv_timeout(WARM_WAIT) {
+                                    Ok(Ok(fresh)) => {
+                                        catalog = Some(fresh);
+                                        refreshing = None;
+                                    }
+                                    Ok(Err(()))
+                                    | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                        refreshing = None;
+                                    }
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                }
                             }
                         }
                         if latest.load(Ordering::SeqCst) != request.id {
@@ -170,11 +200,15 @@ pub fn spawn(config: Commands, events: Sender<Event>, latest: Arc<AtomicU64>) ->
                             continue;
                         }
                         {
-                            let current = catalog.as_ref().expect("the catalog was scanned");
+                            let empty = Catalog::empty();
+                            let current = catalog.as_ref().unwrap_or(&empty);
                             handle(&config, &launcher, current, &events, &latest, request);
                         }
-                        if catalog.as_ref().is_some_and(Catalog::stale) && !refreshing {
-                            refreshing = start_scan(&config, &fresh_tx);
+                        if refreshing.is_none()
+                            && catalog.as_ref().is_none_or(Catalog::stale)
+                            && start_scan(&config, &fresh_tx)
+                        {
+                            refreshing = Some(Instant::now());
                         }
                     }
                 }
@@ -300,7 +334,10 @@ fn read_key(config: &Commands) -> Option<String> {
 
 /// The first non-empty line of a key file, refusing control characters.
 fn key_from_text(text: &str) -> Option<String> {
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = text
+        .lines()
+        .map(|line| line.trim().trim_start_matches('\u{feff}').trim())
+        .find(|line| !line.is_empty())?;
     (!line.chars().any(char::is_control)).then(|| line.to_owned())
 }
 
@@ -1375,6 +1412,7 @@ mod tests {
         );
         assert_eq!(key_from_text("sk-abc\nsk-other"), Some("sk-abc".into()));
         assert_eq!(key_from_text("sk-abc\r\n"), Some("sk-abc".into()));
+        assert_eq!(key_from_text("\u{feff}sk-bom\n"), Some("sk-bom".into()));
         assert_eq!(key_from_text("sk-\u{7}abc\nsk-good"), None);
         assert_eq!(key_from_text("   \n"), None);
     }
