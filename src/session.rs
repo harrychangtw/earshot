@@ -42,9 +42,11 @@ impl Problem {
                 std::env::current_exe().unwrap_or_default().display()
             ),
             Problem::SecureInput => {
-                "Typing is protected here, nothing typed. The menu-bar microphone has the text".into()
+                "Typing is protected here, nothing typed. Copied to clipboard.".into()
             }
-            Problem::AppChanged => "Another app is in front, nothing typed. The menu-bar microphone has the text".into(),
+            Problem::AppChanged => {
+                "Another app is in front, nothing typed. Copied to clipboard.".into()
+            }
             Problem::Failed(why) => format!("Dictation failed: {why}"),
         }
     }
@@ -69,8 +71,9 @@ pub trait Stage {
     fn open(&mut self, id: u64) -> Result<(), Problem>;
     /// Closes the microphone and returns the sound.
     fn close(&mut self) -> Vec<f32>;
-    /// Transcribes and inserts, then reports `Event::Done`.
-    fn transcribe(&mut self, samples: Vec<f32>, released: Instant);
+    /// Transcribes and inserts, or only copies to the clipboard when `copy`, then reports
+    /// `Event::Done`.
+    fn transcribe(&mut self, samples: Vec<f32>, released: Instant, copy: bool);
     fn show(&mut self, status: Status);
 }
 
@@ -83,6 +86,8 @@ pub struct Session<S> {
     capped: bool,
     /// Transcripts not done yet.
     writing: usize,
+    /// Transcripts not done yet that only go to the clipboard.
+    copied: usize,
 }
 
 impl<S: Stage> Session<S> {
@@ -93,6 +98,7 @@ impl<S: Stage> Session<S> {
             recording: false,
             capped: false,
             writing: 0,
+            copied: 0,
         }
     }
 
@@ -112,7 +118,8 @@ impl<S: Stage> Session<S> {
                     Err(problem) => self.report(&problem),
                 }
             }
-            Event::Key(Command::Finish, at) if self.recording => self.finish(at),
+            Event::Key(Command::Finish, at) if self.recording => self.finish(at, false),
+            Event::Key(Command::Interrupt, at) if self.recording => self.finish(at, true),
             Event::Key(Command::Cancel, _) if self.recording => {
                 self.recording = false;
                 self.stage.close();
@@ -121,7 +128,7 @@ impl<S: Stage> Session<S> {
             Event::Key(..) => {}
             Event::Full(id) if self.recording && id == self.id => {
                 self.capped = true;
-                self.finish(Instant::now());
+                self.finish(Instant::now(), false);
             }
             Event::Full(_) => {}
             // A later recording already has the overlay.
@@ -130,12 +137,19 @@ impl<S: Stage> Session<S> {
                 text: "Stopped at 60 seconds, the longest recording".into(),
                 beep: false,
             }),
+            Event::Done(Ok(())) if self.copied > 0 => {
+                self.copied -= 1;
+                self.stage.show(Status::Message {
+                    text: "Copied to clipboard".into(),
+                    beep: false,
+                });
+            }
             Event::Done(Ok(())) => self.stage.show(Status::Idle),
             Event::Done(Err(problem)) => self.report(&problem),
         }
     }
 
-    fn finish(&mut self, at: Instant) {
+    fn finish(&mut self, at: Instant, copy: bool) {
         self.recording = false;
         let samples = self.stage.close();
         if samples.len() < TAP {
@@ -144,8 +158,11 @@ impl<S: Stage> Session<S> {
             self.report(&Problem::NoSpeech);
         } else {
             self.writing += 1;
+            if copy {
+                self.copied += 1;
+            }
             self.stage.show(Status::Writing);
-            self.stage.transcribe(samples, at);
+            self.stage.transcribe(samples, at, copy);
         }
     }
 
@@ -168,6 +185,8 @@ mod tests {
         refuse: Option<Problem>,
         open: bool,
         transcribed: Vec<usize>,
+        /// Whether each transcription was told to copy only.
+        copies: Vec<bool>,
         shown: Vec<Status>,
     }
 
@@ -186,8 +205,9 @@ mod tests {
             assert!(std::mem::take(&mut self.open));
             self.sound.clone()
         }
-        fn transcribe(&mut self, samples: Vec<f32>, _: Instant) {
+        fn transcribe(&mut self, samples: Vec<f32>, _: Instant, copy: bool) {
             self.transcribed.push(samples.len());
+            self.copies.push(copy);
         }
         fn show(&mut self, status: Status) {
             self.shown.push(status);
@@ -219,10 +239,50 @@ mod tests {
         s.on(key(Command::Finish));
         s.on(Event::Done(Ok(())));
         assert_eq!(s.stage.transcribed, [SAMPLE_RATE]);
+        assert_eq!(s.stage.copies, [false]);
         assert_eq!(
             s.stage.shown,
             [Status::Listening, Status::Writing, Status::Idle]
         );
+    }
+
+    #[test]
+    fn interrupt_transcribes_to_clipboard() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        assert_eq!(s.stage.transcribed, [SAMPLE_RATE]);
+        assert_eq!(s.stage.copies, [true]);
+        s.on(Event::Done(Ok(())));
+        assert_eq!(
+            s.stage.shown,
+            [
+                Status::Listening,
+                Status::Writing,
+                Status::Message {
+                    text: "Copied to clipboard".into(),
+                    beep: false
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tap_interrupt_ends_quietly() {
+        let mut s = session(0.1, TAP - 1);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        assert!(s.stage.transcribed.is_empty());
+        assert_eq!(s.stage.shown, [Status::Listening, Status::Idle]);
+    }
+
+    #[test]
+    fn a_silent_interrupt_says_no_speech() {
+        let mut s = session(0.001, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        assert!(s.stage.transcribed.is_empty());
+        assert_eq!(s.stage.shown[1], message(Problem::NoSpeech));
     }
 
     #[test]

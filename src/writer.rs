@@ -2,7 +2,7 @@
 //! for insertion, and frees the model after a while without work.
 
 use crate::config::Config;
-use crate::insert::insert;
+use crate::insert::{copy_only, insert};
 use crate::model::Model;
 use crate::session::{Event, Problem};
 use crate::text;
@@ -17,8 +17,10 @@ pub enum Job {
     Write {
         samples: Vec<f32>,
         released: Instant,
-        /// The app in front at the release.
+        /// The app in front at the release; unused when `copy`.
         target: Option<i32>,
+        /// Put the text on the clipboard only, without typing it.
+        copy: bool,
     },
 }
 
@@ -65,7 +67,8 @@ impl Writer {
                     samples,
                     released,
                     target,
-                }) => self.write(samples, released, target),
+                    copy,
+                }) => self.write(samples, released, target, copy),
                 Err(RecvTimeoutError::Timeout) => self.model = None,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -81,7 +84,7 @@ impl Writer {
         self.model.as_mut().ok_or_else(|| "no model".into())
     }
 
-    fn write(&mut self, samples: Vec<f32>, released: Instant, target: Option<i32>) {
+    fn write(&mut self, samples: Vec<f32>, released: Instant, target: Option<i32>, copy: bool) {
         let transcript = self.warm().and_then(|m| m.transcribe(&samples));
         let text = match transcript {
             Ok(raw) => text::finish(&raw, &self.replacements).ok_or(Problem::NoSpeech),
@@ -91,11 +94,21 @@ impl Writer {
         let events = self.events.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("the main queue");
-            let done = text.and_then(|t| insert(&t, target, mtm));
+            let done = text.and_then(|t| {
+                if copy {
+                    copy_only(&t, mtm)
+                } else {
+                    insert(&t, target, mtm)
+                }
+            });
+            let outcome = match (&done, copy) {
+                (Ok(()), true) => "copied",
+                (Ok(()), false) => "pasted",
+                (Err(_), _) => "not pasted",
+            };
             // Times only: what was said is never logged.
             eprintln!(
-                "earshot: {seconds:.1} s of sound, {} {} ms after release",
-                if done.is_ok() { "pasted" } else { "not pasted" },
+                "earshot: {seconds:.1} s of sound, {outcome} {} ms after release",
                 released.elapsed().as_millis()
             );
             let _ = events.send(Event::Done(done));
