@@ -25,7 +25,7 @@ const PADDING: f64 = 22.0;
 /// Distance from the bottom of the usable screen.
 const BOTTOM: f64 = 48.0;
 /// Width of the line around the capsule.
-const OUTLINE: f64 = 4.0;
+const OUTLINE: f64 = 2.0;
 /// The outline colour, #181818.
 const OUTLINE_RED_GREEN_BLUE: f64 = 24.0 / 255.0;
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
