@@ -2,7 +2,7 @@
 
 use crate::audio::read_wav;
 use crate::config::Config;
-use crate::insert::{front_app, insert};
+use crate::insert::{front_app, insert, restore_now};
 use crate::model::Model;
 use crate::text;
 use objc2::rc::Retained;
@@ -18,12 +18,19 @@ use std::time::{Duration, Instant};
 
 /// Longest wait for a paste to arrive.
 const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Between runs: past the clipboard's return.
-const PAUSE: Duration = Duration::from_millis(800);
+/// Between runs, for the window to settle.
+const PAUSE: Duration = Duration::from_millis(500);
 
 /// Transcribes `wav` and pastes the text `runs` times, printing each time, the median and the
 /// 90th percentile.
 pub fn run(wav: &str, runs: usize) -> Result<(), String> {
+    let done = measure(wav, runs);
+    // The process ends before the clipboard would come back by itself.
+    restore_now();
+    done
+}
+
+fn measure(wav: &str, runs: usize) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
     let config = Config::load()?;
     let samples = read_wav(wav)?;

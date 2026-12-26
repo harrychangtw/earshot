@@ -4,11 +4,7 @@
 /// Enter or send an escape sequence), `replacements` applied, and a space at the end so the
 /// next dictation does not run into it. `None` when nothing was said.
 pub fn finish(raw: &str, replacements: &[(String, String)]) -> Option<String> {
-    let visible: String = raw
-        .chars()
-        .map(|c| if is_unsafe(c) { ' ' } else { c })
-        .collect();
-    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = one_line(raw);
     if !line.chars().any(char::is_alphanumeric) || is_annotation(&line) {
         return None;
     }
@@ -16,7 +12,17 @@ pub fn finish(raw: &str, replacements: &[(String, String)]) -> Option<String> {
     for (from, to) in replacements {
         text = replace_words(&text, from, to);
     }
-    Some(text + " ")
+    // Again, because a replacement can hold anything.
+    Some(one_line(&text) + " ")
+}
+
+/// `text` without unsafe characters, its words one space apart.
+fn one_line(text: &str) -> String {
+    let visible: String = text
+        .chars()
+        .map(|c| if is_unsafe(c) { ' ' } else { c })
+        .collect();
+    visible.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Control characters, line separators, and the invisible marks that reorder text.
@@ -104,6 +110,12 @@ mod tests {
             finish("Ghosty, T Mux and ghostyard; é ghosty", &pairs).unwrap(),
             "Ghostty, tmux and ghostyard; é Ghostty "
         );
+    }
+
+    #[test]
+    fn a_replacement_cannot_press_enter() {
+        let pairs = [("new line".into(), "\r\n".into())];
+        assert_eq!(finish("git push new line", &pairs).unwrap(), "git push ");
     }
 
     #[test]

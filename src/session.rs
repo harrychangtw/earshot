@@ -42,7 +42,7 @@ impl Problem {
                 std::env::current_exe().unwrap_or_default().display()
             ),
             Problem::SecureInput => "A password field has the keyboard, nothing typed".into(),
-            Problem::AppChanged => "Another app is in front. The text is on the clipboard".into(),
+            Problem::AppChanged => "Another app is in front, nothing typed. The menu-bar microphone has the text".into(),
             Problem::Failed(why) => format!("Dictation failed: {why}"),
         }
     }
