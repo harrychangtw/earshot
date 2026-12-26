@@ -13,7 +13,8 @@ cursor of whatever app has the keyboard. Nothing is sent anywhere, and Enter is 
   offers "Copy last dictation".
 - A copied password, if its app marked it as one, is cleared after a dictation instead of coming
   back. A crash within those 1.5 seconds leaves the dictated text on the clipboard.
-- In a password field, or anywhere else macOS protects typing, nothing is inserted.
+- In a password field, or anywhere else macOS protects typing, nothing is inserted; "Copy last
+  dictation" has the text.
 
 English only. Needs an Apple silicon Mac with macOS 14 or later.
 

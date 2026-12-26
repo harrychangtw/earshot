@@ -60,9 +60,10 @@ fn input_of(ty: u32, key: u16, repeat: bool, flags: u64) -> Option<Input> {
     }
 }
 
+/// Whether a real mouse button is down; one left down by another program does not count.
 fn mouse_down() -> bool {
     (0..3).any(|button| unsafe {
-        CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, button)
+        CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, button)
     })
 }
 

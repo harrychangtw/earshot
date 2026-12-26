@@ -36,7 +36,7 @@ struct Saved {
 
 thread_local! {
     static SAVED: RefCell<Option<Saved>> = const { RefCell::new(None) };
-    /// The last transcript, if another app had come to the front. In memory only.
+    /// The last transcript, if it could not be typed. In memory only.
     static UNSENT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -46,17 +46,18 @@ pub fn front_app() -> Option<i32> {
     Some(app.processIdentifier())
 }
 
-/// Inserts `text` at the cursor of the focused app. If that is no longer `target`, nothing is
-/// typed, the clipboard is not touched, and `text` is kept for `copy_unsent`.
+/// Inserts `text` at the cursor of the focused app. If that is no longer `target`, or
+/// typing is protected, the clipboard is not touched and `text` is kept for `copy_unsent`.
 pub fn insert(text: &str, target: Option<i32>, _: MainThreadMarker) -> Result<(), Problem> {
-    if unsafe { IsSecureEventInputEnabled() } {
-        return Err(Problem::SecureInput);
+    let blocked = if unsafe { IsSecureEventInputEnabled() } {
+        Some(Problem::SecureInput)
+    } else {
+        (front_app() != target).then_some(Problem::AppChanged)
+    };
+    UNSENT.set(blocked.is_some().then(|| text.to_owned()));
+    if let Some(problem) = blocked {
+        return Err(problem);
     }
-    if front_app() != target {
-        UNSENT.set(Some(text.to_owned()));
-        return Err(Problem::AppChanged);
-    }
-    UNSENT.set(None);
     let board = NSPasteboard::generalPasteboard();
     let earlier = SAVED.take();
     let items = match earlier {
