@@ -3,7 +3,6 @@
 mod app;
 mod audio;
 mod bench;
-mod check;
 mod config;
 mod ffi;
 mod hotkey;
@@ -11,6 +10,7 @@ mod insert;
 mod menu;
 mod microphone;
 mod model;
+mod motion;
 mod overlay;
 mod session;
 mod tap;
