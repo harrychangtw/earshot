@@ -54,6 +54,7 @@ unsafe extern "C" {
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     pub fn CGEventSourceCreate(state: i32) -> CFTypeRef;
     pub fn CGEventSourceFlagsState(state: i32) -> u64;
+    pub fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
     pub fn CGEventCreateKeyboardEvent(source: CFTypeRef, key: u16, down: bool) -> CGEventRef;
     pub fn CGEventPost(tap: u32, event: CGEventRef);
 }

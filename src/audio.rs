@@ -4,6 +4,7 @@ use crate::ffi::*;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const SAMPLE_RATE: usize = 16_000;
 /// The longest recording, in samples.
@@ -20,13 +21,34 @@ const VOICE_LEVEL: f32 = 0.005;
 /// Voice frames a recording needs: 150 ms.
 const VOICE_FRAMES: usize = 5;
 
+/// The level of the latest buffer, as f32 bits.
+static LEVEL: AtomicU32 = AtomicU32::new(0);
+
+/// How loud the microphone is now (RMS).
+pub fn level() -> f32 {
+    f32::from_bits(LEVEL.load(Ordering::Relaxed))
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    let sum: f32 = samples.iter().map(|s| s * s).sum();
+    (sum / samples.len().max(1) as f32).sqrt()
+}
+
+/// A level as a height from 0 to 1: a quiet room (0.002) is 0 and loud speech (0.2) 1. By ear,
+/// then bent so that syllables stand out.
+pub fn rms_to_height(rms: f32) -> f64 {
+    ((f64::from(rms).log10() + 2.7) / 2.0)
+        .clamp(0.0, 1.0)
+        .powf(1.8)
+}
+
 /// Whether `samples` hold enough sound to be speech. Without this Whisper invents words.
 pub fn has_speech(samples: &[f32]) -> bool {
     samples
         .as_chunks::<FRAME>()
         .0
         .iter()
-        .filter(|f| (f.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt() > VOICE_LEVEL)
+        .filter(|f| rms(*f) > VOICE_LEVEL)
         .take(VOICE_FRAMES)
         .count()
         == VOICE_FRAMES
@@ -67,6 +89,7 @@ extern "C" fn on_buffer(
             std::slice::from_raw_parts(b.data as *const f32, b.byte_size as usize / 4),
         )
     };
+    LEVEL.store(rms(new).to_bits(), Ordering::Relaxed);
     let full = append(
         &mut shared.samples.lock().unwrap_or_else(|e| e.into_inner()),
         new,
@@ -87,6 +110,7 @@ fn check(call: &str, status: i32) -> Result<(), String> {
 impl Recording {
     /// Opens the default input. `on_full` runs once, on an audio thread, at the cap.
     pub fn start(on_full: impl Fn() + Send + Sync + 'static) -> Result<Recording, String> {
+        LEVEL.store(0, Ordering::Relaxed);
         let format = AudioStreamBasicDescription {
             sample_rate: SAMPLE_RATE as f64,
             format_id: kAudioFormatLinearPCM,
@@ -199,6 +223,16 @@ mod tests {
         let with = |ms| [quiet.clone(), tone(0.05, ms), quiet.clone()].concat();
         assert!(!has_speech(&with(60)));
         assert!(has_speech(&with(250)));
+    }
+
+    #[test]
+    fn heights_follow_the_ear() {
+        assert_eq!(rms_to_height(0.0), 0.0);
+        assert_eq!(rms_to_height(0.0015), 0.0);
+        assert!((0.3..0.6).contains(&rms_to_height(0.03)));
+        assert_eq!(rms_to_height(0.5), 1.0);
+        assert_eq!(rms(&[]), 0.0);
+        assert_eq!(rms(&[0.5, -0.5]), 0.5);
     }
 
     #[test]

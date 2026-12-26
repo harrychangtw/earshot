@@ -14,6 +14,7 @@ mod overlay;
 mod session;
 mod tap;
 mod text;
+mod waveform;
 mod writer;
 
 const USAGE: &str = "usage: earshot [download | transcribe WAV... | bench WAV [RUNS]]";
