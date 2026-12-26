@@ -1,0 +1,138 @@
+//! Raw bindings to the C APIs earshot needs: event taps, Accessibility, secure input, audio queues.
+#![allow(non_upper_case_globals, non_snake_case)]
+
+use std::ffi::c_void;
+
+pub type CFTypeRef = *const c_void;
+pub type CGEventRef = *mut c_void;
+
+pub const kCGSessionEventTap: u32 = 1;
+pub const kCGHeadInsertEventTap: u32 = 0;
+pub const kCGEventTapOptionDefault: u32 = 0;
+pub const kCGEventKeyDown: u32 = 10;
+pub const kCGEventKeyUp: u32 = 11;
+pub const kCGEventFlagsChanged: u32 = 12;
+pub const kCGEventTapDisabledByTimeout: u32 = 0xFFFF_FFFE;
+pub const kCGEventTapDisabledByUserInput: u32 = 0xFFFF_FFFF;
+pub const kCGKeyboardEventKeycode: u32 = 9;
+pub const kCGEventSourceUserData: u32 = 42;
+pub const kCGEventSourceStatePrivate: i32 = -1;
+pub const kCGEventSourceStateCombinedSessionState: i32 = 0;
+
+pub const kCGEventFlagMaskShift: u64 = 0x0002_0000;
+pub const kCGEventFlagMaskControl: u64 = 0x0004_0000;
+pub const kCGEventFlagMaskAlternate: u64 = 0x0008_0000;
+pub const kCGEventFlagMaskCommand: u64 = 0x0010_0000;
+/// Device bits inside the event flags: which side's Option key is down.
+pub const NX_DEVICELALTKEYMASK: u64 = 0x20;
+pub const NX_DEVICERALTKEYMASK: u64 = 0x40;
+
+pub type TapCallback =
+    extern "C" fn(proxy: *mut c_void, ty: u32, event: CGEventRef, info: *mut c_void) -> CGEventRef;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    pub fn AXIsProcessTrusted() -> bool;
+    pub fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
+    pub static kAXTrustedCheckOptionPrompt: CFTypeRef;
+    pub fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: TapCallback,
+        info: *mut c_void,
+    ) -> CFTypeRef;
+    pub fn CGEventTapEnable(tap: CFTypeRef, enable: bool);
+    pub fn CGEventGetFlags(event: CGEventRef) -> u64;
+    pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    pub fn CGEventSourceCreate(state: i32) -> CFTypeRef;
+    pub fn CGEventSourceFlagsState(state: i32) -> u64;
+    pub fn CGEventCreateKeyboardEvent(source: CFTypeRef, key: u16, down: bool) -> CGEventRef;
+    pub fn CGEventPost(tap: u32, event: CGEventRef);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    pub static kCFRunLoopCommonModes: CFTypeRef;
+    pub fn CFMachPortCreateRunLoopSource(
+        alloc: CFTypeRef,
+        port: CFTypeRef,
+        order: isize,
+    ) -> CFTypeRef;
+    pub fn CFRunLoopGetCurrent() -> CFTypeRef;
+    pub fn CFRunLoopAddSource(rl: CFTypeRef, src: CFTypeRef, mode: CFTypeRef);
+    pub fn CFRunLoopRun();
+    pub fn CFRelease(cf: CFTypeRef);
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    pub fn IsSecureEventInputEnabled() -> bool;
+}
+
+pub type AudioQueueRef = *mut c_void;
+
+/// Core Audio's description of a sample format.
+#[repr(C)]
+pub struct AudioStreamBasicDescription {
+    pub sample_rate: f64,
+    pub format_id: u32,
+    pub format_flags: u32,
+    pub bytes_per_packet: u32,
+    pub frames_per_packet: u32,
+    pub bytes_per_frame: u32,
+    pub channels_per_frame: u32,
+    pub bits_per_channel: u32,
+    pub reserved: u32,
+}
+
+/// The head of Core Audio's queue buffer; earshot reads only these fields.
+#[repr(C)]
+pub struct AudioQueueBuffer {
+    pub capacity: u32,
+    pub data: *mut c_void,
+    pub byte_size: u32,
+}
+
+pub const kAudioFormatLinearPCM: u32 = u32::from_be_bytes(*b"lpcm");
+pub const kAudioFormatFlagIsFloat: u32 = 1;
+pub const kAudioFormatFlagIsPacked: u32 = 8;
+
+pub type AudioQueueInputCallback = extern "C" fn(
+    info: *mut c_void,
+    queue: AudioQueueRef,
+    buffer: *mut AudioQueueBuffer,
+    start: *const c_void,
+    packets: u32,
+    descriptions: *const c_void,
+);
+
+#[link(name = "AudioToolbox", kind = "framework")]
+unsafe extern "C" {
+    pub fn AudioQueueNewInput(
+        format: *const AudioStreamBasicDescription,
+        callback: AudioQueueInputCallback,
+        info: *mut c_void,
+        run_loop: CFTypeRef,
+        mode: CFTypeRef,
+        flags: u32,
+        out: *mut AudioQueueRef,
+    ) -> i32;
+    pub fn AudioQueueAllocateBuffer(
+        queue: AudioQueueRef,
+        size: u32,
+        out: *mut *mut AudioQueueBuffer,
+    ) -> i32;
+    pub fn AudioQueueEnqueueBuffer(
+        queue: AudioQueueRef,
+        buffer: *mut AudioQueueBuffer,
+        descriptions: u32,
+        description: *const c_void,
+    ) -> i32;
+    pub fn AudioQueueStart(queue: AudioQueueRef, at: *const c_void) -> i32;
+    pub fn AudioQueueStop(queue: AudioQueueRef, immediate: bool) -> i32;
+    pub fn AudioQueueDispose(queue: AudioQueueRef, immediate: bool) -> i32;
+}

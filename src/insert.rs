@@ -1,0 +1,198 @@
+//! Puts text into the focused app: on the clipboard, Cmd+V, then the old clipboard back.
+//! Main thread only.
+
+use crate::ffi::*;
+use crate::session::Problem;
+use crate::tap::OWN_EVENT;
+use dispatch2::{DispatchQueue, DispatchTime};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{AnyThread, MainThreadMarker};
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
+use objc2_foundation::{NSArray, NSString};
+use std::cell::RefCell;
+use std::time::Duration;
+
+/// Virtual key code of V on the layouts macOS uses for shortcuts.
+const KEY_V: u16 = 9;
+/// How long the focused app has to read the clipboard before the old one returns.
+const RESTORE_AFTER: Duration = Duration::from_millis(500);
+/// Tells clipboard managers not to keep the transcript (nspasteboard.org).
+const TRANSIENT: &str = "org.nspasteboard.TransientType";
+
+/// The user's clipboard while a transcript is on it.
+struct Saved {
+    items: Vec<Retained<NSPasteboardItem>>,
+    /// The clipboard's change count once the transcript was written.
+    count: isize,
+}
+
+thread_local! {
+    static SAVED: RefCell<Option<Saved>> = const { RefCell::new(None) };
+}
+
+/// Inserts `text` at the cursor of the focused app.
+pub fn insert(text: &str, _: MainThreadMarker) -> Result<(), Problem> {
+    if unsafe { IsSecureEventInputEnabled() } {
+        return Err(Problem::SecureInput);
+    }
+    let board = NSPasteboard::generalPasteboard();
+    let earlier = SAVED.take();
+    let items = match earlier {
+        // The last transcript is still there: what to restore is what it replaced.
+        Some(s) if s.count == board.changeCount() => s.items,
+        _ => copy_items(&board),
+    };
+    board.clearContents();
+    let string = NSString::from_str(text);
+    let written = board.setString_forType(&string, unsafe { NSPasteboardTypeString });
+    board.setString_forType(&NSString::from_str(""), &NSString::from_str(TRANSIENT));
+    let count = board.changeCount();
+    SAVED.set(Some(Saved { items, count }));
+    let pasted = if written {
+        press_cmd_v()
+    } else {
+        Err(Problem::Failed("the clipboard refused the text".into()))
+    };
+    let when = DispatchTime::try_from(RESTORE_AFTER).unwrap_or(DispatchTime::NOW);
+    let _ = DispatchQueue::main().after(when, move || restore(count));
+    pasted
+}
+
+/// Gives the old clipboard back, unless a later insertion has taken over or the user copied
+/// something in the meantime.
+fn restore(count: isize) {
+    let Some(saved) = SAVED.with_borrow_mut(|s| s.take_if(|s| s.count == count)) else {
+        return;
+    };
+    put_back(&NSPasteboard::generalPasteboard(), saved);
+}
+
+fn put_back(board: &NSPasteboard, saved: Saved) {
+    if board.changeCount() != saved.count {
+        return;
+    }
+    board.clearContents();
+    let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = saved
+        .items
+        .into_iter()
+        .map(ProtocolObject::from_retained)
+        .collect();
+    if !items.is_empty() {
+        board.writeObjects(&NSArray::from_retained_slice(&items));
+    }
+}
+
+/// Copies every item in every type: an item cannot be written back once the board is cleared.
+fn copy_items(board: &NSPasteboard) -> Vec<Retained<NSPasteboardItem>> {
+    let Some(items) = board.pasteboardItems() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| {
+            let copy = NSPasteboardItem::init(NSPasteboardItem::alloc());
+            for ty in item.types().iter() {
+                if let Some(data) = item.dataForType(&ty) {
+                    copy.setData_forType(&data, &ty);
+                }
+            }
+            copy
+        })
+        .collect()
+}
+
+/// Presses Cmd+V, whatever keys are physically held. Marked, so our own tap ignores it.
+fn press_cmd_v() -> Result<(), Problem> {
+    unsafe {
+        let source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        let mut posted = true;
+        for down in [true, false] {
+            let event = CGEventCreateKeyboardEvent(source, KEY_V, down);
+            if event.is_null() {
+                posted = false;
+                continue;
+            }
+            CGEventSetFlags(event, kCGEventFlagMaskCommand);
+            CGEventSetIntegerValueField(event, kCGEventSourceUserData, OWN_EVENT);
+            CGEventPost(kCGSessionEventTap, event);
+            CFRelease(event);
+        }
+        if !source.is_null() {
+            CFRelease(source);
+        }
+        posted
+            .then_some(())
+            .ok_or_else(|| Problem::Failed("no key event".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::msg_send;
+
+    /// A private pasteboard, so the tests never touch the user's clipboard. Freed on drop.
+    struct Board(Retained<NSPasteboard>);
+
+    impl std::ops::Deref for Board {
+        type Target = NSPasteboard;
+        fn deref(&self) -> &NSPasteboard {
+            &self.0
+        }
+    }
+
+    impl Drop for Board {
+        fn drop(&mut self) {
+            // SAFETY: a documented method without arguments or result; nothing uses it after.
+            unsafe { msg_send![&*self.0, releaseGlobally] }
+        }
+    }
+
+    fn board(text: &str) -> Board {
+        let board = Board(NSPasteboard::pasteboardWithUniqueName());
+        write(&board, text);
+        board
+    }
+
+    fn write(board: &NSPasteboard, text: &str) {
+        board.clearContents();
+        board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    }
+
+    fn read(board: &NSPasteboard) -> Option<String> {
+        board
+            .stringForType(unsafe { NSPasteboardTypeString })
+            .map(|s| s.to_string())
+    }
+
+    #[test]
+    fn the_old_clipboard_comes_back() {
+        let board = board("before");
+        let items = copy_items(&board);
+        write(&board, "transcript");
+        let count = board.changeCount();
+        put_back(&board, Saved { items, count });
+        assert_eq!(read(&board).as_deref(), Some("before"));
+    }
+
+    #[test]
+    fn an_empty_clipboard_comes_back_empty() {
+        let board = board("transcript");
+        let count = board.changeCount();
+        let items = Vec::new();
+        put_back(&board, Saved { items, count });
+        assert_eq!(read(&board), None);
+    }
+
+    #[test]
+    fn a_newer_copy_is_left_alone() {
+        let board = board("before");
+        let items = copy_items(&board);
+        write(&board, "transcript");
+        let count = board.changeCount();
+        write(&board, "copied by the user");
+        put_back(&board, Saved { items, count });
+        assert_eq!(read(&board).as_deref(), Some("copied by the user"));
+    }
+}
