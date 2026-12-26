@@ -34,12 +34,12 @@ const TICK: f64 = 0.05;
 /// 47.5 pt, and scaled by that value elsewhere.
 const ISLAND_HEIGHT: f64 = 74.0;
 /// Width of the shape before any message text.
-const ISLAND_WIDTH: f64 = 164.0;
+const ISLAND_WIDTH: f64 = 180.0;
 /// Its height before it grows: the island as the screen draws it.
 const ISLAND_CLOSED: f64 = 50.0;
 /// Depth at which the bars and a message sit, from the top edge.
 const ISLAND_MIDDLE: f64 = 62.0;
-const ISLAND_RADIUS: f64 = 16.0;
+const ISLAND_RADIUS: f64 = 20.0;
 const REFERENCE_SAFE_TOP: f64 = 47.5;
 /// Seconds the shape takes to grow or shrink.
 const GROW: f64 = 0.18;
@@ -379,10 +379,11 @@ mod tests {
         let Place::Island { frame, closed } = place(&island_screen(), waveform::WIDTH) else {
             panic!("an island screen needs the island shape");
         };
-        // 166 wide (the waveform and its padding), centred on the 70 pt gap at x 1032.
-        assert_eq!(frame.size.width, 166.0);
-        assert_eq!(frame.origin.x, 949.0);
-        assert_eq!(frame.origin.x + frame.size.width, 1115.0);
+        // 180 wide, wider than the island as the screen draws it with a microphone open,
+        // centred on the 70 pt gap at x 1032.
+        assert_eq!(frame.size.width, 180.0);
+        assert_eq!(frame.origin.x, 942.0);
+        assert_eq!(frame.origin.x + frame.size.width, 1122.0);
         // Hanging from the top edge: 74 pt grown, 50 pt closed.
         assert_eq!(frame.origin.y, 1347.0 - 74.0);
         assert_eq!(closed.origin.y, 1347.0 - 50.0);
@@ -410,7 +411,7 @@ mod tests {
         let Place::Island { frame, closed } = place(&values, waveform::WIDTH) else {
             panic!()
         };
-        assert_eq!(frame.origin.x, 949.0 + 2064.0);
+        assert_eq!(frame.origin.x, 942.0 + 2064.0);
         assert_eq!(frame.size.width, closed.size.width);
         assert_eq!(frame.origin.y, 1273.0);
     }
