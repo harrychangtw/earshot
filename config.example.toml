@@ -10,3 +10,28 @@ unload_after_minutes = 30
 # What is still heard wrong, and what to type instead. Whole words, any case.
 [replacements]
 "ghosty" = "Ghostty"
+
+# Voice commands (hold right Option + Shift). All keys below are optional and show the defaults.
+[commands]
+# OpenAI-style base URL of the router model.
+endpoint = "https://roost-api.cerulean.works/v1"
+# Model sent in each routing request.
+model = "deepseek-v4.1-flash"
+# File holding the bearer token; read for each command and never logged.
+key_file = "~/.config/roost/key"
+# Folders scanned for Claude Roost sessions, each up to one level of nesting.
+# Worktrees (*-wt) and hidden folders are skipped.
+roots = ["~/Documents/05-dev", "~/Documents/03-cerulean"]
+# Folders scanned up to three levels deep for Raycast script commands (files with a
+# @raycast.schemaVersion and @raycast.title header). Empty means the same as roots.
+raycast_roots = []
+# How long a routing request may take, in seconds.
+timeout_seconds = 8
+# Program and arguments that start a Claude session in a new Ghostty window.
+# A task said after "in <folder>" is appended as the first message.
+claude_command = ["claude-roost"]
+
+# Spoken alias = an indexed folder name or a path to add. Uncomment and edit.
+[commands.folders]
+# "idea lab" = "idea-lab"
+# "e-shop" = "~/Documents/05-dev/earshot"
