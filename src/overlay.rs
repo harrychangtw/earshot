@@ -207,10 +207,12 @@ mod tests {
     #[test]
     fn the_waveform_capsule_is_as_wide_as_before() {
         let frame = pill_frame(waveform::WIDTH, WAVE_PADDING);
-        assert_eq!(frame.size.width, 166.0);
+        // The old layout: 31 bars over 122 px in a pill with 22 px on each side.
+        let old_width = 30.0 * 4.0 + 2.0 + 2.0 * PADDING;
+        assert_eq!(frame.size.width, old_width);
         assert_eq!(frame.size.height, HEIGHT);
-        let text = pill_frame(40.0, PADDING);
-        assert_eq!(text.size.width, 84.0);
+        // A message keeps its padding.
+        assert_eq!(pill_frame(40.0, PADDING).size.width, 40.0 + 2.0 * PADDING);
     }
 
     #[test]
@@ -227,7 +229,7 @@ mod tests {
                 left + waveform::BAR_WIDTH
             };
             let dx = corner_x - centre;
-            let dy = (HEIGHT - waveform::MAX_HEIGHT) / 2.0;
+            let dy = waveform::MAX_HEIGHT / 2.0;
             assert!((dx * dx + dy * dy).sqrt() <= radius);
         }
     }
