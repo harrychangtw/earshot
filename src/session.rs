@@ -136,6 +136,14 @@ enum CommandRun {
     Landed(u64, Result<Finished, Problem>),
 }
 
+/// What an older plain transcript has to tell the user while a command is still under way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PlainNotice {
+    Failed(Problem),
+    Copied,
+    Capped,
+}
+
 pub struct Session<S> {
     stage: S,
     /// Number of the latest recording.
@@ -145,11 +153,34 @@ pub struct Session<S> {
     command: bool,
     /// The last recording was cut off at the cap.
     capped: bool,
-    /// Plain transcripts not done yet, oldest first: `true` when only going to the clipboard.
+    /// Plain transcripts not done yet, oldest first: `(copied, capped)`.
     /// `Done` reports them in the same order.
-    pending: VecDeque<bool>,
+    pending: VecDeque<(bool, bool)>,
     /// The current command's progress on the pill, if one was just finished.
     run: Option<CommandRun>,
+    /// An older plain transcript's failure or clipboard notice, held until the command lands.
+    plain_notice: Option<PlainNotice>,
+}
+
+fn plain_notice(result: Result<(), Problem>, copied: bool, capped: bool) -> Option<PlainNotice> {
+    match result {
+        Err(problem) => Some(PlainNotice::Failed(problem)),
+        Ok(()) if capped => Some(PlainNotice::Capped),
+        Ok(()) if copied => Some(PlainNotice::Copied),
+        Ok(()) => None,
+    }
+}
+
+fn notice_text(notice: PlainNotice) -> (String, bool) {
+    match notice {
+        PlainNotice::Failed(problem) => problem_text(&problem),
+        PlainNotice::Copied => ("Copied to clipboard".into(), false),
+        PlainNotice::Capped => ("Stopped at 60 seconds, the longest recording".into(), false),
+    }
+}
+
+fn problem_text(problem: &Problem) -> (String, bool) {
+    (problem.message(), *problem != Problem::NoSpeech)
 }
 
 impl<S: Stage> Session<S> {
@@ -162,14 +193,15 @@ impl<S: Stage> Session<S> {
             capped: false,
             pending: VecDeque::new(),
             run: None,
+            plain_notice: None,
         }
     }
 
     pub fn on(&mut self, event: Event) {
-        let copied = if matches!(event, Event::Done(_)) {
-            self.pending.pop_front().unwrap_or(false)
+        let (copied, was_capped) = if matches!(event, Event::Done(_)) {
+            self.pending.pop_front().unwrap_or((false, false))
         } else {
-            false
+            (false, false)
         };
         match event {
             Event::Key(Command::Start, _) if !self.recording => self.start(false),
@@ -194,7 +226,7 @@ impl<S: Stage> Session<S> {
             Event::Full(_) => {}
             // A later recording already has the overlay.
             Event::Done(_) if self.recording || !self.pending.is_empty() => {}
-            Event::Done(result) => self.plain_done(result, copied),
+            Event::Done(result) => self.plain_done(result, copied, was_capped),
             Event::CommandText {
                 id,
                 text,
@@ -214,7 +246,8 @@ impl<S: Stage> Session<S> {
                 if matches!(self.run, Some(CommandRun::Running(run_id)) if run_id == id) {
                     if self.pending.is_empty() {
                         self.run = None;
-                        self.finish_command(outcome);
+                        let notice = self.plain_notice.take();
+                        self.finish_command(outcome, notice);
                     } else {
                         self.run = Some(CommandRun::Landed(id, outcome));
                     }
@@ -227,6 +260,7 @@ impl<S: Stage> Session<S> {
     fn start(&mut self, command: bool) {
         self.id += 1;
         self.run = None;
+        self.plain_notice = None;
         match self.stage.open(self.id) {
             Ok(()) => {
                 self.recording = true;
@@ -258,7 +292,7 @@ impl<S: Stage> Session<S> {
             self.stage.show(Status::Progress("Transcribing…".into()));
             self.stage.transcribe(self.id, samples, at, Task::Command);
         } else {
-            self.pending.push_back(copy);
+            self.pending.push_back((copy, self.capped));
             self.stage.show(Status::Writing);
             let task = if copy { Task::Copy } else { Task::Insert };
             self.stage.transcribe(self.id, samples, at, task);
@@ -266,31 +300,33 @@ impl<S: Stage> Session<S> {
     }
 
     /// A plain transcript landed, with the last held one's `Done` now delivered.
-    fn plain_done(&mut self, result: Result<(), Problem>, copied: bool) {
+    fn plain_done(&mut self, result: Result<(), Problem>, copied: bool, capped: bool) {
         if matches!(self.run, Some(CommandRun::Running(id)) if id == self.id) {
-            // The command for this recording is still under way: keep the pill for it, but
-            // never hide a failure or a copied-only notice from the user.
-            match result {
-                Err(problem) => self.report(&problem),
-                Ok(()) if copied || self.capped => self.show_plain_ok(copied),
-                Ok(()) => {}
+            // The command for this recording is still under way: keep the pill for it, but keep
+            // any failure or clipboard notice until the command lands.
+            if let Some(notice) = plain_notice(result, copied, capped) {
+                self.plain_notice = Some(notice);
             }
             return;
         }
         if matches!(self.run, Some(CommandRun::Landed(id, _)) if id == self.id) {
+            if let Some(notice) = plain_notice(result, copied, capped) {
+                self.plain_notice = Some(notice);
+            }
             if let Some(CommandRun::Landed(_, outcome)) = self.run.take() {
-                self.finish_command(outcome);
+                let notice = self.plain_notice.take();
+                self.finish_command(outcome, notice);
             }
             return;
         }
         match result {
-            Ok(()) => self.show_plain_ok(copied),
+            Ok(()) => self.show_plain_ok(copied, capped),
             Err(problem) => self.report(&problem),
         }
     }
 
-    fn show_plain_ok(&mut self, copied: bool) {
-        if self.capped {
+    fn show_plain_ok(&mut self, copied: bool, capped: bool) {
+        if capped {
             self.stage.show(Status::Message {
                 text: "Stopped at 60 seconds, the longest recording".into(),
                 beep: false,
@@ -305,18 +341,33 @@ impl<S: Stage> Session<S> {
         }
     }
 
-    fn finish_command(&mut self, outcome: Result<Finished, Problem>) {
-        match outcome {
-            Ok(Finished::Pasted(Some(note))) => self.stage.show(Status::Message {
-                text: note,
-                beep: false,
-            }),
-            Ok(_) if self.capped => self.stage.show(Status::Message {
-                text: "Stopped at 60 seconds, the longest recording".into(),
-                beep: false,
-            }),
-            Ok(_) => self.stage.show(Status::Done),
-            Err(problem) => self.report(&problem),
+    fn finish_command(&mut self, outcome: Result<Finished, Problem>, notice: Option<PlainNotice>) {
+        let command_notice = match outcome {
+            Ok(Finished::Pasted(Some(note))) => Some((note, false)),
+            Ok(_) if self.capped => {
+                Some(("Stopped at 60 seconds, the longest recording".into(), false))
+            }
+            Ok(_) => None,
+            Err(problem) => Some(problem_text(&problem)),
+        };
+        let plain = notice.map(notice_text);
+        match (command_notice, plain) {
+            (Some((first, first_beep)), Some((second, second_beep))) if first == second => {
+                self.stage.show(Status::Message {
+                    text: first,
+                    beep: first_beep || second_beep,
+                });
+            }
+            (Some((first, first_beep)), Some((second, second_beep))) => {
+                self.stage.show(Status::Message {
+                    text: format!("{first} · {second}"),
+                    beep: first_beep || second_beep,
+                });
+            }
+            (Some((text, beep)), None) | (None, Some((text, beep))) => {
+                self.stage.show(Status::Message { text, beep });
+            }
+            (None, None) => self.stage.show(Status::Done),
         }
     }
 
@@ -327,10 +378,8 @@ impl<S: Stage> Session<S> {
     }
 
     fn report(&mut self, problem: &Problem) {
-        self.stage.show(Status::Message {
-            text: problem.message(),
-            beep: *problem != Problem::NoSpeech,
-        });
+        let (text, beep) = problem_text(problem);
+        self.stage.show(Status::Message { text, beep });
     }
 }
 
@@ -644,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_failure_is_reported_while_a_command_runs() {
+    fn a_plain_failure_is_held_and_reported_when_the_command_lands() {
         let mut s = session(0.1, SAMPLE_RATE);
         s.on(key(Command::Start));
         s.on(key(Command::Finish));
@@ -652,7 +701,64 @@ mod tests {
         s.on(key(Command::Finish));
         let problem = Problem::SecureInput;
         s.on(Event::Done(Err(problem.clone())));
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Progress("Transcribing…".into())),
+            "the failure waits instead of overwriting the command's status"
+        );
+        s.on(Event::CommandDone {
+            id: 2,
+            outcome: Ok(Finished::Acted),
+        });
         assert_eq!(s.stage.shown.last(), Some(&message(problem)));
+    }
+
+    #[test]
+    fn a_plain_failure_survives_a_command_that_landed_first() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(Event::CommandDone {
+            id: 2,
+            outcome: Ok(Finished::Pasted(Some("Roost key missing, pasted".into()))),
+        });
+        let problem = Problem::SecureInput;
+        s.on(Event::Done(Err(problem.clone())));
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Message {
+                text: format!("Roost key missing, pasted · {}", problem.message()),
+                beep: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_copied_plain_transcript_waits_for_the_command_to_land() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(Event::Done(Ok(())));
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Progress("Transcribing…".into())),
+            "the copied notice waits instead of hiding the command pill"
+        );
+        s.on(Event::CommandDone {
+            id: 2,
+            outcome: Ok(Finished::Acted),
+        });
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Message {
+                text: "Copied to clipboard".into(),
+                beep: false,
+            })
+        );
     }
 
     #[test]

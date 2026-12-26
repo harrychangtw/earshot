@@ -93,7 +93,7 @@ pub fn request_body(
         "tools": tools(),
         "tool_choice": "auto",
         "temperature": 0,
-        "max_tokens": 512
+        "max_tokens": 1024
     })
 }
 

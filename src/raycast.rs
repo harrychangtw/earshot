@@ -136,7 +136,13 @@ fn collect(dir: &Path, depth: usize, out: &mut Vec<Script>) {
         if name.starts_with('.') || name.ends_with("-wt") {
             continue;
         }
-        if path.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             let skipped = matches!(
                 name.as_str(),
                 "node_modules" | "target" | "vendor" | "dist" | "build"
@@ -370,6 +376,23 @@ mod tests {
         assert_eq!(
             index.resolve("word count.sh").unwrap().title,
             "Email Triage"
+        );
+    }
+
+    #[test]
+    fn symlinks_are_not_indexed() {
+        let temp = fixture();
+        let outside = Temp::new();
+        let target = outside.0.join("outside.sh");
+        write(&target, WORD_COUNT, true);
+        std::os::unix::fs::symlink(&target, temp.0.join("scripts/raycast/linked.sh")).unwrap();
+        let index = Index::scan(std::slice::from_ref(&temp.0));
+        assert_eq!(index.scripts.len(), 2, "{:?}", index.scripts);
+        assert!(
+            !index
+                .scripts
+                .iter()
+                .any(|script| script.path.ends_with("linked.sh"))
         );
     }
 

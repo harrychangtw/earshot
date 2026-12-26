@@ -99,7 +99,6 @@ struct Mac {
 
 impl Stage for Mac {
     fn open(&mut self, id: u64) -> Result<(), Problem> {
-        self.latest.store(id, Ordering::SeqCst);
         if !microphone::granted() {
             microphone::ask();
             return Err(Problem::MicrophoneDenied);
@@ -114,6 +113,7 @@ impl Stage for Mac {
             let _ = events.send(Event::Full(id));
         });
         self.recording = Some(recording.map_err(Problem::Failed)?);
+        self.latest.store(id, Ordering::SeqCst);
         Ok(())
     }
 

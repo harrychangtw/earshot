@@ -346,6 +346,7 @@ fn failure_note(error: &roost::Error) -> &'static str {
     match error {
         roost::Error::Timeout => "Roost timed out, pasted",
         roost::Error::Unreachable => "Roost unreachable, pasted",
+        roost::Error::Refused(401 | 403) => "Roost refused the key, pasted",
         roost::Error::Refused(_) | roost::Error::BadResponse(_) => "Roost error, pasted",
     }
 }
@@ -986,6 +987,8 @@ mod tests {
         for (error, note) in [
             (roost::Error::Timeout, "Roost timed out, pasted"),
             (roost::Error::Unreachable, "Roost unreachable, pasted"),
+            (roost::Error::Refused(401), "Roost refused the key, pasted"),
+            (roost::Error::Refused(403), "Roost refused the key, pasted"),
             (roost::Error::Refused(500), "Roost error, pasted"),
             (
                 roost::Error::BadResponse("no choices".into()),

@@ -103,7 +103,8 @@ extern "C" fn on_event(_: *mut c_void, ty: u32, event: CGEventRef, _: *mut c_voi
         // The release may have been missed while the tap was off.
         let flags = unsafe { CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) };
         let ro_held = flags & NX_DEVICERALTKEYMASK != 0;
-        let shift_held = flags & kCGEventFlagMaskShift != 0;
+        let shifts = NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK;
+        let shift_held = flags & shifts != 0;
         send(
             HOTKEY.with_borrow_mut(|h| h.resync(ro_held, shift_held)),
             at,
