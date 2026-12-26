@@ -59,6 +59,8 @@ pub enum Status {
     Idle,
     Listening,
     Writing,
+    /// A transcript was typed: the pill folds into a check and leaves by itself.
+    Done,
     /// A short message that goes away by itself; `beep` when something needs attention.
     Message {
         text: String,
@@ -142,7 +144,7 @@ impl<S: Stage> Session<S> {
                 text: "Copied to clipboard".into(),
                 beep: false,
             }),
-            Event::Done(Ok(())) => self.stage.show(Status::Idle),
+            Event::Done(Ok(())) => self.stage.show(Status::Done),
             Event::Done(Err(problem)) => self.report(&problem),
         }
     }
@@ -238,7 +240,7 @@ mod tests {
         assert_eq!(s.stage.copies, [false]);
         assert_eq!(
             s.stage.shown,
-            [Status::Listening, Status::Writing, Status::Idle]
+            [Status::Listening, Status::Writing, Status::Done]
         );
     }
 
@@ -291,7 +293,7 @@ mod tests {
         s.on(key(Command::Finish));
         s.on(Event::Done(Ok(())));
         assert_eq!(s.stage.copies, [true, false]);
-        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
     }
 
     #[test]
@@ -303,7 +305,29 @@ mod tests {
         s.on(key(Command::Start));
         s.on(key(Command::Finish));
         s.on(Event::Done(Ok(())));
-        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+    }
+
+    #[test]
+    fn only_a_typed_transcript_shows_the_check() {
+        let copied = Status::Message {
+            text: "Copied to clipboard".into(),
+            beep: false,
+        };
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        s.on(Event::Done(Ok(())));
+        assert_eq!(s.stage.shown.last(), Some(&copied));
+        // The next dictation, typed as usual, lands with the check.
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        s.on(Event::Done(Ok(())));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+        assert_eq!(
+            s.stage.shown.iter().filter(|s| **s == Status::Done).count(),
+            1
+        );
     }
 
     #[test]
@@ -358,7 +382,11 @@ mod tests {
         s.on(key(Command::Finish));
         assert_eq!(s.stage.transcribed, [MAX_SAMPLES]);
         s.on(Event::Done(Ok(())));
-        assert!(matches!(s.stage.shown.last(), Some(Status::Message { .. })));
+        let message = Status::Message {
+            text: "Stopped at 60 seconds, the longest recording".into(),
+            beep: false,
+        };
+        assert_eq!(s.stage.shown.last(), Some(&message));
     }
 
     #[test]
@@ -392,7 +420,7 @@ mod tests {
         s.on(Event::Done(Ok(())));
         assert_eq!(s.stage.shown.last(), Some(&Status::Writing));
         s.on(Event::Done(Ok(())));
-        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
     }
 
     #[test]

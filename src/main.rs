@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod bench;
+mod check;
 mod config;
 mod ffi;
 mod hotkey;
