@@ -45,8 +45,10 @@ enum Hold {
     Up,
     /// Held and talking.
     Talking,
-    /// Still held after a cancel.
+    /// Still held after Esc cancelled. The app saw nothing of it.
     Spent,
+    /// Still held, as a modifier for other keys. The app saw those, so it must see the release.
+    Modifier,
 }
 
 /// Follows the talk key and Esc.
@@ -85,7 +87,7 @@ impl Hotkey {
                 let was = std::mem::take(&mut self.hold);
                 Verdict {
                     command: (was == Hold::Talking).then_some(Command::Finish),
-                    swallow: was != Hold::Up,
+                    swallow: matches!(was, Hold::Talking | Hold::Spent),
                 }
             }
             // An Esc held since before belongs to the app, which must see its release: it cancels
@@ -109,10 +111,14 @@ impl Hotkey {
                 swallow: true,
             },
             // Right Option is being used as a modifier: let the key through and stop listening.
-            Input::Down { .. } => {
+            Input::Down { key, .. } => {
                 let talking = self.hold == Hold::Talking;
-                if talking {
-                    self.hold = Hold::Spent;
+                if self.hold != Hold::Up {
+                    self.hold = Hold::Modifier;
+                }
+                if key == ESC {
+                    // A fresh press: whatever was hidden before is over.
+                    self.esc_hidden = false;
                 }
                 Verdict {
                     command: talking.then_some(Command::Cancel),
@@ -202,8 +208,23 @@ mod tests {
                 (Some(Command::Start), true),
                 (Some(Command::Cancel), false),
                 (None, false),
-                (None, true),
+                (None, false),
             ]
+        );
+    }
+
+    #[test]
+    fn a_hidden_esc_whose_release_was_missed_does_not_hide_the_next() {
+        assert_eq!(
+            run(&[
+                DOWN,
+                down(ESC),
+                Input::TalkUp,
+                down(ESC),
+                ESC_REPEAT,
+                Input::Up { key: ESC }
+            ])[3..],
+            [(None, false), (None, false), (None, false)]
         );
     }
 

@@ -16,6 +16,8 @@ use objc2_foundation::{
 };
 use std::time::{Duration, Instant};
 
+/// Longest wait for the bench window to get the keyboard.
+const FOCUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait for a paste to arrive.
 const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Between runs, for the window to settle.
@@ -38,7 +40,8 @@ fn measure(wav: &str, runs: usize) -> Result<(), String> {
     let replacements: Vec<_> = config.replacements.into_iter().collect();
     let app = NSApplication::sharedApplication(mtm);
     let (window, view) = window(&app, mtm);
-    pump(&app, PAUSE, || false);
+    // macOS may take a moment to hand the keyboard over.
+    pump(&app, FOCUS_TIMEOUT, || window.isKeyWindow());
     let mut times = Vec::new();
     for n in 1..=runs {
         if !window.isKeyWindow() {
