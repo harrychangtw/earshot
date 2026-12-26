@@ -16,6 +16,45 @@ pub enum Event {
     Full(u64),
     /// A transcript was inserted, or not.
     Done(Result<(), Problem>),
+    /// A command recording was transcribed; classify it and act on the result.
+    CommandText {
+        id: u64,
+        text: String,
+        /// The app in front when the keys were released, for a fallback paste.
+        target: Option<i32>,
+        released: Instant,
+    },
+    /// What a command is doing right now, for a pill that describes it.
+    Progress {
+        id: u64,
+        text: String,
+    },
+    /// A command finished: its actions ran, or it fell back to pasting.
+    CommandDone {
+        id: u64,
+        outcome: Result<Finished, Problem>,
+    },
+}
+
+/// How a command finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Finished {
+    /// The actions ran.
+    Acted,
+    /// No action ran, so the transcript was pasted. `None` lands like a dictation;
+    /// `Some(note)` shows the note instead.
+    Pasted(Option<String>),
+}
+
+/// What a recording is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    /// Plain dictation: insert at the cursor.
+    Insert,
+    /// An interrupted recording: copy the transcript to the clipboard only.
+    Copy,
+    /// A spoken command: route it through Roost.
+    Command,
 }
 
 /// Why nothing was inserted.
@@ -28,6 +67,8 @@ pub enum Problem {
     /// Another app came to the front before the text was ready.
     AppChanged,
     Failed(String),
+    /// A command action could not be carried out.
+    Command(String),
 }
 
 impl Problem {
@@ -49,6 +90,7 @@ impl Problem {
                 "Another app is in front, nothing typed. Copied to clipboard.".into()
             }
             Problem::Failed(why) => format!("Dictation failed: {why}"),
+            Problem::Command(why) => format!("Command failed: {why}"),
         }
     }
 }
@@ -58,7 +100,11 @@ impl Problem {
 pub enum Status {
     Idle,
     Listening,
+    /// Listening for a spoken command: the pill says so instead of showing bars.
+    CommandListening,
     Writing,
+    /// A command's current stage: "Transcribing…", "Thinking…", an action description.
+    Progress(String),
     /// A transcript was typed: the pill gathers into a dot and leaves by itself.
     Done,
     /// A short message that goes away by itself; `beep` when something needs attention.
@@ -74,10 +120,20 @@ pub trait Stage {
     fn open(&mut self, id: u64) -> Result<(), Problem>;
     /// Closes the microphone and returns the sound.
     fn close(&mut self) -> Vec<f32>;
-    /// Transcribes and inserts, or only copies to the clipboard when `copy`, then reports
-    /// `Event::Done`.
-    fn transcribe(&mut self, samples: Vec<f32>, released: Instant, copy: bool);
+    /// Transcribes the recording and either inserts it, copies it, or routes a command.
+    fn transcribe(&mut self, id: u64, samples: Vec<f32>, released: Instant, task: Task);
+    /// Asks the router what the command transcript means and carries it out.
+    fn classify(&mut self, id: u64, text: String, target: Option<i32>, released: Instant);
     fn show(&mut self, status: Status);
+}
+
+/// How far the current command has got with the pill.
+#[derive(Clone, Debug)]
+enum CommandRun {
+    /// The command for this recording is being routed or carried out.
+    Running(u64),
+    /// Its outcome waits for older plain transcripts to finish landing.
+    Landed(u64, Result<Finished, Problem>),
 }
 
 pub struct Session<S> {
@@ -85,11 +141,15 @@ pub struct Session<S> {
     /// Number of the latest recording.
     id: u64,
     recording: bool,
+    /// The current recording is a command.
+    command: bool,
     /// The last recording was cut off at the cap.
     capped: bool,
-    /// Transcripts not done yet, oldest first: `true` when only going to the clipboard. `Done`
-    /// reports them in the same order.
+    /// Plain transcripts not done yet, oldest first: `true` when only going to the clipboard.
+    /// `Done` reports them in the same order.
     pending: VecDeque<bool>,
+    /// The current command's progress on the pill, if one was just finished.
+    run: Option<CommandRun>,
 }
 
 impl<S: Stage> Session<S> {
@@ -98,8 +158,10 @@ impl<S: Stage> Session<S> {
             stage,
             id: 0,
             recording: false,
+            command: false,
             capped: false,
             pending: VecDeque::new(),
+            run: None,
         }
     }
 
@@ -110,21 +172,17 @@ impl<S: Stage> Session<S> {
             false
         };
         match event {
-            Event::Key(Command::Start, _) if !self.recording => {
-                self.id += 1;
-                match self.stage.open(self.id) {
-                    Ok(()) => {
-                        self.recording = true;
-                        self.capped = false;
-                        self.stage.show(Status::Listening);
-                    }
-                    Err(problem) => self.report(&problem),
-                }
+            Event::Key(Command::Start, _) if !self.recording => self.start(false),
+            Event::Key(Command::StartVoice, _) if !self.recording => self.start(true),
+            Event::Key(Command::Upgrade, _) if self.recording && !self.command => {
+                self.command = true;
+                self.stage.show(Status::CommandListening);
             }
             Event::Key(Command::Finish, at) if self.recording => self.finish(at, false),
             Event::Key(Command::Interrupt, at) if self.recording => self.finish(at, true),
             Event::Key(Command::Cancel, _) if self.recording => {
                 self.recording = false;
+                self.command = false;
                 self.stage.close();
                 self.stage.show(Status::Idle);
             }
@@ -136,21 +194,58 @@ impl<S: Stage> Session<S> {
             Event::Full(_) => {}
             // A later recording already has the overlay.
             Event::Done(_) if self.recording || !self.pending.is_empty() => {}
-            Event::Done(Ok(())) if self.capped => self.stage.show(Status::Message {
-                text: "Stopped at 60 seconds, the longest recording".into(),
-                beep: false,
-            }),
-            Event::Done(Ok(())) if copied => self.stage.show(Status::Message {
-                text: "Copied to clipboard".into(),
-                beep: false,
-            }),
-            Event::Done(Ok(())) => self.stage.show(Status::Done),
-            Event::Done(Err(problem)) => self.report(&problem),
+            Event::Done(result) => self.plain_done(result, copied),
+            Event::CommandText {
+                id,
+                text,
+                target,
+                released,
+            } => {
+                if self.current(id) {
+                    self.stage.show(Status::Progress("Thinking…".into()));
+                }
+                self.stage.classify(id, text, target, released);
+            }
+            Event::Progress { id, text } if self.current(id) => {
+                self.stage.show(Status::Progress(text));
+            }
+            Event::Progress { .. } => {}
+            Event::CommandDone { id, outcome } if id == self.id && !self.recording => {
+                if matches!(self.run, Some(CommandRun::Running(run_id)) if run_id == id) {
+                    if self.pending.is_empty() {
+                        self.run = None;
+                        self.finish_command(outcome);
+                    } else {
+                        self.run = Some(CommandRun::Landed(id, outcome));
+                    }
+                }
+            }
+            Event::CommandDone { .. } => {}
+        }
+    }
+
+    fn start(&mut self, command: bool) {
+        self.id += 1;
+        self.run = None;
+        match self.stage.open(self.id) {
+            Ok(()) => {
+                self.recording = true;
+                self.capped = false;
+                self.command = command;
+                self.stage.show(if command {
+                    Status::CommandListening
+                } else {
+                    Status::Listening
+                });
+            }
+            Err(problem) => self.report(&problem),
         }
     }
 
     fn finish(&mut self, at: Instant, copy: bool) {
         self.recording = false;
+        let command = self.command && !copy;
+        self.command = false;
         let samples = self.stage.close();
         // `Event::Full` may still be on its way: the sound itself says the cap was reached.
         self.capped = samples.len() >= MAX_SAMPLES;
@@ -158,11 +253,63 @@ impl<S: Stage> Session<S> {
             self.stage.show(Status::Idle);
         } else if !has_speech(&samples) {
             self.report(&Problem::NoSpeech);
+        } else if command {
+            self.run = Some(CommandRun::Running(self.id));
+            self.stage.show(Status::Progress("Transcribing…".into()));
+            self.stage.transcribe(self.id, samples, at, Task::Command);
         } else {
             self.pending.push_back(copy);
             self.stage.show(Status::Writing);
-            self.stage.transcribe(samples, at, copy);
+            let task = if copy { Task::Copy } else { Task::Insert };
+            self.stage.transcribe(self.id, samples, at, task);
         }
+    }
+
+    /// A plain transcript landed, with the last held one's `Done` now delivered.
+    fn plain_done(&mut self, result: Result<(), Problem>, copied: bool) {
+        if matches!(self.run, Some(CommandRun::Running(id)) if id == self.id) {
+            // The command for this recording is still under way: keep the pill for it.
+            return;
+        }
+        if matches!(self.run, Some(CommandRun::Landed(id, _)) if id == self.id) {
+            if let Some(CommandRun::Landed(_, outcome)) = self.run.take() {
+                self.finish_command(outcome);
+            }
+            return;
+        }
+        match result {
+            Ok(()) if self.capped => self.stage.show(Status::Message {
+                text: "Stopped at 60 seconds, the longest recording".into(),
+                beep: false,
+            }),
+            Ok(()) if copied => self.stage.show(Status::Message {
+                text: "Copied to clipboard".into(),
+                beep: false,
+            }),
+            Ok(()) => self.stage.show(Status::Done),
+            Err(problem) => self.report(&problem),
+        }
+    }
+
+    fn finish_command(&mut self, outcome: Result<Finished, Problem>) {
+        match outcome {
+            Ok(Finished::Pasted(Some(note))) => self.stage.show(Status::Message {
+                text: note,
+                beep: false,
+            }),
+            Ok(_) if self.capped => self.stage.show(Status::Message {
+                text: "Stopped at 60 seconds, the longest recording".into(),
+                beep: false,
+            }),
+            Ok(_) => self.stage.show(Status::Done),
+            Err(problem) => self.report(&problem),
+        }
+    }
+
+    /// Whether status for recording `id` should still show: nothing newer is recording or
+    /// waiting to be typed.
+    fn current(&self, id: u64) -> bool {
+        id == self.id && !self.recording && self.pending.is_empty()
     }
 
     fn report(&mut self, problem: &Problem) {
@@ -185,6 +332,8 @@ mod tests {
         transcribed: Vec<usize>,
         /// Whether each transcription was told to copy only.
         copies: Vec<bool>,
+        tasks: Vec<Task>,
+        classified: Vec<String>,
         shown: Vec<Status>,
     }
 
@@ -203,9 +352,13 @@ mod tests {
             assert!(std::mem::take(&mut self.open));
             self.sound.clone()
         }
-        fn transcribe(&mut self, samples: Vec<f32>, _: Instant, copy: bool) {
+        fn transcribe(&mut self, _: u64, samples: Vec<f32>, _: Instant, task: Task) {
             self.transcribed.push(samples.len());
-            self.copies.push(copy);
+            self.copies.push(task == Task::Copy);
+            self.tasks.push(task);
+        }
+        fn classify(&mut self, _: u64, text: String, _: Option<i32>, _: Instant) {
+            self.classified.push(text);
         }
         fn show(&mut self, status: Status) {
             self.shown.push(status);
@@ -430,5 +583,229 @@ mod tests {
         s.on(key(Command::Start));
         s.on(key(Command::Finish));
         assert_eq!(s.stage.shown, [message(Problem::MicrophoneDenied)]);
+    }
+
+    fn command_text(id: u64, text: &str) -> Event {
+        Event::CommandText {
+            id,
+            text: text.into(),
+            target: Some(7),
+            released: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_plain_transcript_landing_while_a_command_runs_waits_for_the_command() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Writing));
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        let before = s.stage.shown.len();
+        s.on(Event::Done(Ok(())));
+        assert_eq!(
+            s.stage.shown.len(),
+            before,
+            "the older plain Done must not hide the running command"
+        );
+        s.on(command_text(2, "search rust"));
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Progress("Thinking…".into()))
+        );
+        s.on(Event::Progress {
+            id: 2,
+            text: "Searching AI Mode for rust…".into(),
+        });
+        s.on(Event::CommandDone {
+            id: 2,
+            outcome: Ok(Finished::Acted),
+        });
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+        assert_eq!(
+            s.stage.shown.iter().filter(|s| **s == Status::Done).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_command_landing_before_an_older_plain_transcript_shows_after_it() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(Event::CommandDone {
+            id: 2,
+            outcome: Ok(Finished::Pasted(Some("Roost key missing, pasted".into()))),
+        });
+        assert!(
+            !matches!(
+                s.stage.shown.last(),
+                Some(Status::Message { text, .. }) if text == "Roost key missing, pasted"
+            ),
+            "the command outcome waits for the older plain transcript"
+        );
+        s.on(Event::Done(Ok(())));
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Message {
+                text: "Roost key missing, pasted".into(),
+                beep: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_command_recording_shows_its_status_sequence() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        assert_eq!(s.stage.shown, [Status::CommandListening]);
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.tasks, [Task::Command]);
+        assert!(s.stage.classified.is_empty());
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Progress("Transcribing…".into()))
+        );
+        s.on(command_text(1, "search rust"));
+        assert_eq!(s.stage.classified, ["search rust"]);
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Progress("Thinking…".into()))
+        );
+        s.on(Event::Progress {
+            id: 1,
+            text: "Searching AI Mode for rust…".into(),
+        });
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Progress("Searching AI Mode for rust…".into()))
+        );
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Acted),
+        });
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+    }
+
+    #[test]
+    fn shift_pressed_during_plain_dictation_upgrades_it_to_a_command() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        assert_eq!(s.stage.shown, [Status::Listening]);
+        s.on(key(Command::Upgrade));
+        assert_eq!(s.stage.shown, [Status::Listening, Status::CommandListening]);
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.tasks, [Task::Command]);
+    }
+
+    #[test]
+    fn interrupting_a_command_copies_it_without_classifying() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Interrupt));
+        assert_eq!(s.stage.tasks, [Task::Copy]);
+        assert!(s.stage.classified.is_empty());
+        s.on(Event::Done(Ok(())));
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Message {
+                text: "Copied to clipboard".into(),
+                beep: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_command_with_no_action_lands_as_a_paste() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(command_text(1, "hello there"));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Pasted(None)),
+        });
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+    }
+
+    #[test]
+    fn a_command_fallback_note_is_shown_without_a_beep() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(command_text(1, "search rust"));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Pasted(Some("Roost key missing, pasted".into()))),
+        });
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Message {
+                text: "Roost key missing, pasted".into(),
+                beep: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_command_action_is_reported() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(command_text(1, "open ghostty"));
+        let problem = Problem::Command("could not open Obsidian".into());
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Err(problem.clone()),
+        });
+        assert_eq!(s.stage.shown.last(), Some(&message(problem)));
+    }
+
+    #[test]
+    fn status_from_an_older_command_does_not_replace_a_newer_recording() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(key(Command::Start));
+        s.on(command_text(1, "search rust"));
+        s.on(Event::Progress {
+            id: 1,
+            text: "Searching AI Mode for rust…".into(),
+        });
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Acted),
+        });
+        assert_eq!(s.stage.classified, ["search rust"]);
+        assert_eq!(s.stage.shown.last(), Some(&Status::Listening));
+    }
+
+    #[test]
+    fn a_silent_command_says_no_speech() {
+        let mut s = session(0.001, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        assert!(s.stage.tasks.is_empty());
+        assert_eq!(s.stage.shown[1], message(Problem::NoSpeech));
+    }
+
+    #[test]
+    fn a_command_at_the_cap_still_says_it_stopped_at_60_seconds() {
+        let mut s = session(0.1, MAX_SAMPLES);
+        s.on(key(Command::StartVoice));
+        s.on(Event::Full(1));
+        assert_eq!(s.stage.tasks, [Task::Command]);
+        s.on(command_text(1, "open obsidian"));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Acted),
+        });
+        assert!(matches!(
+            s.stage.shown.last(),
+            Some(Status::Message { text, .. }) if text.contains("60 seconds")
+        ));
     }
 }

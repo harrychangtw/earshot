@@ -134,12 +134,13 @@ pub fn floor_wait(since_release: f64) -> f64 {
     (FLOOR - since_release).max(0.0)
 }
 
-/// Capsule width, `seconds` into the exit.
-pub fn exit_width(seconds: f64) -> f64 {
+/// Capsule width, `seconds` into the exit from a capsule `from` wide: it gathers into the blob
+/// and fades away.
+pub fn exit_width_from(seconds: f64, from: f64) -> f64 {
     let t = seconds.clamp(0.0, EXIT);
     let hold = GATHER + BLOB_HOLD;
     if t < GATHER {
-        lerp(PROCESSING, BLOB, ease_in_out(t / GATHER))
+        lerp(from, BLOB, ease_in_out(t / GATHER))
     } else if t < hold {
         BLOB
     } else {
@@ -367,10 +368,17 @@ mod tests {
     fn the_exit_narrows_the_dash_into_the_dot_and_fades_in_four_tenths() {
         assert!((EXIT - 0.4).abs() < 1e-9);
         const { assert!(GATHER > 0.0 && BLOB_HOLD > 0.0 && VANISH > 0.0) };
-        assert_eq!(exit_width(0.0), PROCESSING);
-        assert_eq!(exit_width(GATHER), BLOB);
-        assert_eq!(exit_width(GATHER + BLOB_HOLD), BLOB);
-        assert!(exit_width(EXIT) < BLOB);
+        assert_eq!(exit_width_from(0.0, PROCESSING), PROCESSING);
+        assert_eq!(exit_width_from(GATHER, PROCESSING), BLOB);
+        // A command's status pill is as wide as its text and gathers from there.
+        assert_eq!(exit_width_from(0.0, 220.0), 220.0);
+        assert_eq!(exit_width_from(GATHER, 220.0), BLOB);
+        assert_eq!(
+            exit_width_from(EXIT, 220.0),
+            exit_width_from(EXIT, PROCESSING)
+        );
+        assert_eq!(exit_width_from(GATHER + BLOB_HOLD, PROCESSING), BLOB);
+        assert!(exit_width_from(EXIT, PROCESSING) < BLOB);
         // The dash returns home and narrows: its width shrinks from the line's to the dot's,
         // its height grows to the dot's, so at the end of the gather it is the round dot.
         assert_eq!(return_home(0.0), 0.0);

@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::insert::{copy_only, insert};
 use crate::model::Model;
-use crate::session::{Event, Problem};
+use crate::session::{Event, Problem, Task};
 use crate::text;
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 pub enum Job {
     /// Load the model if it is not in memory: a recording has just begun.
     Warm,
+    /// Transcribe one recording and either insert it, copy it, or hand a command on for routing.
     Write {
+        id: u64,
         samples: Vec<f32>,
         released: Instant,
-        /// The app in front at the release; unused when `copy`.
+        /// The app in front at the release; unused for a plain copy.
         target: Option<i32>,
-        /// Put the text on the clipboard only, without typing it.
-        copy: bool,
+        task: Task,
     },
 }
 
@@ -64,11 +65,12 @@ impl Writer {
                     }
                 }
                 Ok(Job::Write {
+                    id,
                     samples,
                     released,
                     target,
-                    copy,
-                }) => self.write(samples, released, target, copy),
+                    task,
+                }) => self.write(id, samples, released, target, task),
                 Err(RecvTimeoutError::Timeout) => self.model = None,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -84,12 +86,45 @@ impl Writer {
         self.model.as_mut().ok_or_else(|| "no model".into())
     }
 
-    fn write(&mut self, samples: Vec<f32>, released: Instant, target: Option<i32>, copy: bool) {
+    fn write(
+        &mut self,
+        id: u64,
+        samples: Vec<f32>,
+        released: Instant,
+        target: Option<i32>,
+        task: Task,
+    ) {
         let transcript = self.warm().and_then(|m| m.transcribe(&samples));
         let text = match transcript {
             Ok(raw) => text::finish(&raw, &self.replacements).ok_or(Problem::NoSpeech),
             Err(e) => Err(Problem::Failed(e)),
         };
+        if task == Task::Command {
+            let events = self.events.clone();
+            match text {
+                Ok(text) => {
+                    // Times only: what was said is never logged.
+                    eprintln!(
+                        "earshot: command transcribed {} ms after release",
+                        released.elapsed().as_millis()
+                    );
+                    let _ = events.send(Event::CommandText {
+                        id,
+                        text,
+                        target,
+                        released,
+                    });
+                }
+                Err(problem) => {
+                    let _ = events.send(Event::CommandDone {
+                        id,
+                        outcome: Err(command_problem(problem)),
+                    });
+                }
+            }
+            return;
+        }
+        let copy = task == Task::Copy;
         let seconds = samples.len() as f64 / crate::audio::SAMPLE_RATE as f64;
         let events = self.events.clone();
         DispatchQueue::main().exec_async(move || {
@@ -114,5 +149,27 @@ impl Writer {
             );
             let _ = events.send(Event::Done(done));
         });
+    }
+}
+
+/// A command that could not be transcribed says so as a command problem, not a dictation one.
+fn command_problem(problem: Problem) -> Problem {
+    match problem {
+        Problem::Failed(why) => Problem::Command(why),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_errors_on_a_command_are_command_problems() {
+        assert_eq!(
+            command_problem(Problem::Failed("model did not load".into())),
+            Problem::Command("model did not load".into())
+        );
+        assert_eq!(command_problem(Problem::NoSpeech), Problem::NoSpeech);
     }
 }
