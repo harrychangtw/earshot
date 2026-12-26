@@ -1,0 +1,28 @@
+[package]
+name = "earshot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Local system-wide dictation for macOS"
+license = "MIT"
+publish = false
+
+[dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+hound = "3.5"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+objc2-quartz-core = "0.3"
+objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+toml = "0.9"
+whisper-rs = { version = "=0.16.0", features = ["metal"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

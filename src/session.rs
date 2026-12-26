@@ -1,0 +1,273 @@
+//! One dictation after another: what happens at each key command, at the cap and when a
+//! transcript is done. The microphone, the model and the screen sit behind `Stage`.
+
+use crate::audio::{SAMPLE_RATE, has_speech};
+use crate::hotkey::Command;
+use std::time::Instant;
+
+/// Shorter recordings are taps, not talking: they end without a message.
+const TAP: usize = SAMPLE_RATE * 3 / 10;
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Key(Command, Instant),
+    /// Recording number `.0` reached the cap.
+    Full(u64),
+    /// A transcript was inserted, or not.
+    Done(Result<(), Problem>),
+}
+
+/// Why nothing was inserted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    NoSpeech,
+    MicrophoneDenied,
+    ModelMissing,
+    SecureInput,
+    Failed(String),
+}
+
+impl Problem {
+    pub fn message(&self) -> String {
+        match self {
+            Problem::NoSpeech => "No speech heard".into(),
+            Problem::MicrophoneDenied => {
+                "Microphone is off. System Settings > Privacy & Security > Microphone: turn on Earshot"
+                    .into()
+            }
+            Problem::ModelMissing => format!(
+                "Model missing. Run: {} download",
+                std::env::current_exe().unwrap_or_default().display()
+            ),
+            Problem::SecureInput => "A password field has the keyboard, nothing typed".into(),
+            Problem::Failed(why) => format!("Dictation failed: {why}"),
+        }
+    }
+}
+
+/// What the overlay shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Idle,
+    Listening,
+    Writing,
+    /// A short message that goes away by itself; `beep` when something needs attention.
+    Message {
+        text: String,
+        beep: bool,
+    },
+}
+
+/// Everything a session does to the world.
+pub trait Stage {
+    /// Opens the microphone for recording `id`.
+    fn open(&mut self, id: u64) -> Result<(), Problem>;
+    /// Closes the microphone and returns the sound.
+    fn close(&mut self) -> Vec<f32>;
+    /// Transcribes and inserts, then reports `Event::Done`.
+    fn transcribe(&mut self, samples: Vec<f32>, released: Instant);
+    fn show(&mut self, status: Status);
+}
+
+pub struct Session<S> {
+    stage: S,
+    /// Number of the latest recording.
+    id: u64,
+    recording: bool,
+}
+
+impl<S: Stage> Session<S> {
+    pub fn new(stage: S) -> Self {
+        Session {
+            stage,
+            id: 0,
+            recording: false,
+        }
+    }
+
+    pub fn on(&mut self, event: Event) {
+        match event {
+            Event::Key(Command::Start, _) if !self.recording => {
+                self.id += 1;
+                match self.stage.open(self.id) {
+                    Ok(()) => {
+                        self.recording = true;
+                        self.stage.show(Status::Listening);
+                    }
+                    Err(problem) => self.report(&problem),
+                }
+            }
+            Event::Key(Command::Finish, at) if self.recording => self.finish(at),
+            Event::Key(Command::Cancel, _) if self.recording => {
+                self.recording = false;
+                self.stage.close();
+                self.stage.show(Status::Idle);
+            }
+            Event::Key(..) => {}
+            Event::Full(id) if self.recording && id == self.id => self.finish(Instant::now()),
+            Event::Full(_) => {}
+            // The next recording already has the overlay.
+            Event::Done(_) if self.recording => {}
+            Event::Done(Ok(())) => self.stage.show(Status::Idle),
+            Event::Done(Err(problem)) => self.report(&problem),
+        }
+    }
+
+    fn finish(&mut self, at: Instant) {
+        self.recording = false;
+        let samples = self.stage.close();
+        if samples.len() < TAP {
+            self.stage.show(Status::Idle);
+        } else if !has_speech(&samples) {
+            self.report(&Problem::NoSpeech);
+        } else {
+            self.stage.show(Status::Writing);
+            self.stage.transcribe(samples, at);
+        }
+    }
+
+    fn report(&mut self, problem: &Problem) {
+        self.stage.show(Status::Message {
+            text: problem.message(),
+            beep: *problem != Problem::NoSpeech,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::MAX_SAMPLES;
+
+    #[derive(Default)]
+    struct Fake {
+        sound: Vec<f32>,
+        refuse: Option<Problem>,
+        open: bool,
+        transcribed: Vec<usize>,
+        shown: Vec<Status>,
+    }
+
+    impl Stage for Fake {
+        fn open(&mut self, _: u64) -> Result<(), Problem> {
+            assert!(!self.open);
+            match self.refuse.take() {
+                Some(problem) => Err(problem),
+                None => {
+                    self.open = true;
+                    Ok(())
+                }
+            }
+        }
+        fn close(&mut self) -> Vec<f32> {
+            assert!(std::mem::take(&mut self.open));
+            self.sound.clone()
+        }
+        fn transcribe(&mut self, samples: Vec<f32>, _: Instant) {
+            self.transcribed.push(samples.len());
+        }
+        fn show(&mut self, status: Status) {
+            self.shown.push(status);
+        }
+    }
+
+    fn session(level: f32, samples: usize) -> Session<Fake> {
+        Session::new(Fake {
+            sound: vec![level; samples],
+            ..Fake::default()
+        })
+    }
+
+    fn key(command: Command) -> Event {
+        Event::Key(command, Instant::now())
+    }
+
+    fn message(problem: Problem) -> Status {
+        Status::Message {
+            text: problem.message(),
+            beep: problem != Problem::NoSpeech,
+        }
+    }
+
+    #[test]
+    fn hold_talk_release_transcribes_once() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        s.on(Event::Done(Ok(())));
+        assert_eq!(s.stage.transcribed, [SAMPLE_RATE]);
+        assert_eq!(
+            s.stage.shown,
+            [Status::Listening, Status::Writing, Status::Idle]
+        );
+    }
+
+    #[test]
+    fn an_empty_recording_or_a_tap_ends_quietly() {
+        for samples in [0, TAP - 1] {
+            let mut s = session(0.1, samples);
+            s.on(key(Command::Start));
+            s.on(key(Command::Finish));
+            assert!(s.stage.transcribed.is_empty());
+            assert_eq!(s.stage.shown, [Status::Listening, Status::Idle]);
+        }
+    }
+
+    #[test]
+    fn silence_says_so_and_inserts_nothing() {
+        let mut s = session(0.001, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        assert!(s.stage.transcribed.is_empty());
+        assert_eq!(s.stage.shown[1], message(Problem::NoSpeech));
+    }
+
+    #[test]
+    fn cancel_closes_the_microphone_and_drops_the_sound() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Cancel));
+        assert!(!s.stage.open);
+        assert!(s.stage.transcribed.is_empty());
+        assert_eq!(s.stage.shown, [Status::Listening, Status::Idle]);
+    }
+
+    #[test]
+    fn the_cap_transcribes_and_the_late_release_does_nothing() {
+        let mut s = session(0.1, MAX_SAMPLES);
+        s.on(key(Command::Start));
+        s.on(Event::Full(1));
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.transcribed, [MAX_SAMPLES]);
+    }
+
+    #[test]
+    fn a_cap_from_the_recording_before_is_ignored() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        s.on(key(Command::Start));
+        s.on(Event::Full(1));
+        assert!(s.stage.open);
+        assert_eq!(s.stage.transcribed.len(), 1);
+    }
+
+    #[test]
+    fn a_transcript_done_while_talking_again_leaves_the_overlay() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        s.on(key(Command::Start));
+        s.on(Event::Done(Err(Problem::NoSpeech)));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Listening));
+    }
+
+    #[test]
+    fn a_microphone_that_does_not_open_is_reported() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.stage.refuse = Some(Problem::MicrophoneDenied);
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.shown, [message(Problem::MicrophoneDenied)]);
+    }
+}

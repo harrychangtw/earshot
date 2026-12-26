@@ -1,0 +1,213 @@
+//! Microphone capture: 16 kHz mono in memory, open only between `start` and `finish`.
+
+use crate::ffi::*;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use std::sync::Mutex;
+
+pub const SAMPLE_RATE: usize = 16_000;
+/// The longest recording, in samples.
+pub const MAX_SAMPLES: usize = 60 * SAMPLE_RATE;
+
+/// 20 ms per buffer, so a release loses at most that much.
+const BUFFER_SAMPLES: usize = SAMPLE_RATE / 50;
+const BUFFERS: usize = 8;
+
+/// 30 ms, the frame the speech check looks at.
+const FRAME: usize = SAMPLE_RATE * 30 / 1000;
+/// A frame this loud (RMS) counts as voice. A quiet room is about 0.001 to 0.002.
+const VOICE_LEVEL: f32 = 0.005;
+/// Voice frames a recording needs: 150 ms.
+const VOICE_FRAMES: usize = 5;
+
+/// Whether `samples` hold enough sound to be speech. Without this Whisper invents words.
+pub fn has_speech(samples: &[f32]) -> bool {
+    samples
+        .as_chunks::<FRAME>()
+        .0
+        .iter()
+        .filter(|f| (f.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt() > VOICE_LEVEL)
+        .take(VOICE_FRAMES)
+        .count()
+        == VOICE_FRAMES
+}
+
+/// Adds `new` to `samples` up to the cap. True when this call reached it.
+fn append(samples: &mut Vec<f32>, new: &[f32]) -> bool {
+    let room = MAX_SAMPLES - samples.len();
+    samples.extend_from_slice(&new[..new.len().min(room)]);
+    room > 0 && samples.len() == MAX_SAMPLES
+}
+
+struct Shared {
+    samples: Mutex<Vec<f32>>,
+    on_full: Box<dyn Fn() + Send + Sync>,
+}
+
+/// A running recording. Dropping it closes the microphone and discards the sound.
+pub struct Recording {
+    queue: AudioQueueRef,
+    shared: Box<Shared>,
+}
+
+extern "C" fn on_buffer(
+    info: *mut c_void,
+    queue: AudioQueueRef,
+    buffer: *mut AudioQueueBuffer,
+    _: *const c_void,
+    _: u32,
+    _: *const c_void,
+) {
+    // SAFETY: `info` is the `Shared` that `Recording` keeps until the queue is disposed, and
+    // Core Audio owns `buffer`, filled with `byte_size` bytes of f32 samples.
+    let (shared, new) = unsafe {
+        let b = &*buffer;
+        (
+            &*(info as *const Shared),
+            std::slice::from_raw_parts(b.data as *const f32, b.byte_size as usize / 4),
+        )
+    };
+    let full = append(
+        &mut shared.samples.lock().unwrap_or_else(|e| e.into_inner()),
+        new,
+    );
+    if full {
+        (shared.on_full)();
+    }
+    unsafe { AudioQueueEnqueueBuffer(queue, buffer, 0, null()) };
+}
+
+fn check(call: &str, status: i32) -> Result<(), String> {
+    match status {
+        0 => Ok(()),
+        s => Err(format!("{call} failed ({s})")),
+    }
+}
+
+impl Recording {
+    /// Opens the default input. `on_full` runs once, on an audio thread, at the cap.
+    pub fn start(on_full: impl Fn() + Send + Sync + 'static) -> Result<Recording, String> {
+        let format = AudioStreamBasicDescription {
+            sample_rate: SAMPLE_RATE as f64,
+            format_id: kAudioFormatLinearPCM,
+            format_flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            bytes_per_packet: 4,
+            frames_per_packet: 1,
+            bytes_per_frame: 4,
+            channels_per_frame: 1,
+            bits_per_channel: 32,
+            reserved: 0,
+        };
+        let mut recording = Recording {
+            queue: null_mut(),
+            shared: Box::new(Shared {
+                samples: Mutex::new(Vec::with_capacity(10 * SAMPLE_RATE)),
+                on_full: Box::new(on_full),
+            }),
+        };
+        let info = &raw const *recording.shared as *mut c_void;
+        unsafe {
+            check(
+                "AudioQueueNewInput",
+                AudioQueueNewInput(
+                    &format,
+                    on_buffer,
+                    info,
+                    null(),
+                    null(),
+                    0,
+                    &mut recording.queue,
+                ),
+            )?;
+            for _ in 0..BUFFERS {
+                let mut buffer = null_mut();
+                check(
+                    "AudioQueueAllocateBuffer",
+                    AudioQueueAllocateBuffer(
+                        recording.queue,
+                        (BUFFER_SAMPLES * 4) as u32,
+                        &mut buffer,
+                    ),
+                )?;
+                check(
+                    "AudioQueueEnqueueBuffer",
+                    AudioQueueEnqueueBuffer(recording.queue, buffer, 0, null()),
+                )?;
+            }
+            check("AudioQueueStart", AudioQueueStart(recording.queue, null()))?;
+        }
+        Ok(recording)
+    }
+
+    /// The sound so far. The microphone closes when the recording is dropped.
+    pub fn take(&self) -> Vec<f32> {
+        std::mem::take(
+            &mut self
+                .shared
+                .samples
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if !self.queue.is_null() {
+            unsafe {
+                AudioQueueStop(self.queue, true);
+                AudioQueueDispose(self.queue, true);
+            }
+        }
+    }
+}
+
+/// Reads a 16 kHz mono 16-bit WAV file.
+pub fn read_wav(path: &str) -> Result<Vec<f32>, String> {
+    let mut reader = hound::WavReader::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let spec = reader.spec();
+    if (spec.sample_rate, spec.channels, spec.bits_per_sample) != (SAMPLE_RATE as u32, 1, 16) {
+        return Err(format!("{path}: need 16 kHz mono 16-bit"));
+    }
+    reader
+        .samples::<i16>()
+        .map(|s| s.map(|s| s as f32 / 32768.0).map_err(|e| e.to_string()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(level: f32, ms: usize) -> Vec<f32> {
+        // A square wave's RMS is its level.
+        (0..SAMPLE_RATE * ms / 1000)
+            .map(|i| if i / 20 % 2 == 0 { level } else { -level })
+            .collect()
+    }
+
+    #[test]
+    fn silence_and_room_noise_are_not_speech() {
+        assert!(!has_speech(&[]));
+        assert!(!has_speech(&tone(0.0, 2000)));
+        assert!(!has_speech(&tone(0.002, 2000)));
+    }
+
+    #[test]
+    fn a_click_is_not_speech_but_a_word_is() {
+        let quiet = tone(0.001, 500);
+        let with = |ms| [quiet.clone(), tone(0.05, ms), quiet.clone()].concat();
+        assert!(!has_speech(&with(60)));
+        assert!(has_speech(&with(250)));
+    }
+
+    #[test]
+    fn append_stops_at_the_cap_and_says_so_once() {
+        let mut samples = vec![0.0; MAX_SAMPLES - 10];
+        assert!(!append(&mut samples, &[0.0; 5]));
+        assert!(append(&mut samples, &[0.0; 20]));
+        assert_eq!(samples.len(), MAX_SAMPLES);
+        assert!(!append(&mut samples, &[0.0; 20]));
+        assert_eq!(samples.len(), MAX_SAMPLES);
+    }
+}

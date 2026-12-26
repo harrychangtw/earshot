@@ -1,0 +1,12 @@
+# Copy to ~/.config/earshot/config.toml and open Earshot again. Every key is optional.
+
+# Names and terms you say, spelled as they should be typed. Keep it to a few dozen.
+vocabulary = ["tmux", "Ghostty", "worktree", "cargo clippy"]
+
+# Free the model after this many idle minutes. The next press loads it again while you talk.
+# 0 keeps it in memory.
+unload_after_minutes = 30
+
+# What is still heard wrong, and what to type instead. Whole words, any case.
+[replacements]
+"ghosty" = "Ghostty"
