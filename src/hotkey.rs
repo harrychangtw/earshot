@@ -1,4 +1,5 @@
-//! What the keys mean: hold right Option to talk, Esc to cancel. Pure state, no macOS calls.
+//! What the keys mean: hold right Option to talk, Esc to cancel, another key or a click to
+//! interrupt. Pure state, no macOS calls.
 
 /// Virtual key code of the right Option key.
 pub const RIGHT_OPTION: u16 = 61;
@@ -28,6 +29,8 @@ pub enum Input {
 pub enum Command {
     Start,
     Finish,
+    /// Another key or a click while talking: stop, but keep what was said.
+    Interrupt,
     Cancel,
 }
 
@@ -121,7 +124,11 @@ impl Hotkey {
                     self.esc_hidden = false;
                 }
                 Verdict {
-                    command: talking.then_some(Command::Cancel),
+                    command: talking.then_some(if key == ESC {
+                        Command::Cancel
+                    } else {
+                        Command::Interrupt
+                    }),
                     swallow: false,
                 }
             }
@@ -139,6 +146,8 @@ mod tests {
     use super::*;
 
     const V: u16 = 9;
+    /// Stands for a mouse button among key codes, which end at 127 (as in `tap.rs`).
+    const MOUSE: u16 = u16::MAX;
 
     fn run(inputs: &[Input]) -> Vec<(Option<Command>, bool)> {
         let mut hotkey = Hotkey::default();
@@ -206,8 +215,20 @@ mod tests {
             run(&[DOWN, down(V), Input::Up { key: V }, Input::TalkUp]),
             [
                 (Some(Command::Start), true),
-                (Some(Command::Cancel), false),
+                (Some(Command::Interrupt), false),
                 (None, false),
+                (None, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_click_interrupts_and_reaches_the_app() {
+        assert_eq!(
+            run(&[DOWN, down(MOUSE), Input::TalkUp]),
+            [
+                (Some(Command::Start), true),
+                (Some(Command::Interrupt), false),
                 (None, false),
             ]
         );

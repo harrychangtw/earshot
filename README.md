@@ -3,18 +3,22 @@
 Local system-wide dictation for macOS. Hold right Option, talk, let go: the text appears at the
 cursor of whatever app has the keyboard. Nothing is sent anywhere, and Enter is never pressed.
 
-- **Hold right Option** to talk, up to 60 seconds. **Esc** cancels.
-- Right Option with another key or a click still works as a modifier and records nothing.
+- **Hold right Option** to talk, up to 60 seconds. **Esc** cancels and discards the recording.
+- Pressing another key or clicking while you talk stops the recording and copies what you said to
+  the clipboard without typing it.
+- Right Option with another key or a click already held still works as a modifier and records
+  nothing.
 - The microphone is open only while the key is held. Sound stays in memory and is dropped after
   transcription; no file is written and nothing said is logged.
 - The text goes in through the clipboard and Cmd+V, and your clipboard comes back 1.5 seconds
   later. Clipboard managers are told to skip it, and it is not shared with your other devices. If
-  another app has come to the front in the meantime nothing is typed, and the menu-bar microphone
-  offers "Copy last dictation".
+  another app has come to the front in the meantime, or typing is protected, nothing is typed: the
+  text is copied to the clipboard instead, and the menu-bar microphone offers "Copy last dictation"
+  to copy it again.
 - A copied password, if its app marked it as one, is cleared after a dictation instead of coming
   back. A crash within those 1.5 seconds leaves the dictated text on the clipboard.
-- In a password field, or anywhere else macOS protects typing, nothing is inserted; "Copy last
-  dictation" has the text.
+- In a password field, or anywhere else macOS protects typing, nothing is inserted; the text is
+  copied to the clipboard instead.
 
 English only. Needs an Apple silicon Mac with macOS 14 or later.
 
@@ -25,7 +29,7 @@ Needs Rust 1.88 or later, CMake and Xcode Command Line Tools.
 ```sh
 ./bundle.sh                                                  # makes target/Earshot.app
 rm -rf /Applications/Earshot.app && cp -R target/Earshot.app /Applications/
-/Applications/Earshot.app/Contents/MacOS/earshot download    # the model, once, 574 MB
+/Applications/Earshot.app/Contents/MacOS/earshot download    # the models, once, 1.83 GB
 open /Applications/Earshot.app
 ```
 
@@ -45,9 +49,9 @@ macOS asks for two permissions, both under System Settings > Privacy & Security:
 - **Microphone**, to hear you.
 - **Accessibility**, to see the talk key and press Cmd+V.
 
-The menu-bar microphone has "Copy last dictation" when a transcript was not typed because the app
-changed or typing was protected, "Start at login", off by default, and "Quit Earshot". Turn "Start
-at login" on once the app is in the place you will keep it.
+The menu-bar microphone has "Copy last dictation" after a transcript went to the clipboard without
+being typed, "Start at login", off by default, and "Quit Earshot". Turn "Start at login" on once
+the app is in the place you will keep it.
 
 ## Update
 
@@ -80,10 +84,14 @@ model stays in memory.
 
 ## Model
 
-Whisper large-v3-turbo, 5-bit, through whisper.cpp on the GPU. `earshot download` fetches it from a
-pinned revision on Hugging Face, checks its SHA-256 and puts it in
-`~/Library/Application Support/earshot`. That command is the only one that uses the network;
-dictation and the commands below run entirely on this Mac.
+Qwen3-ASR 1.7B, 5-bit, through llama.cpp on the GPU: 1.47 GB for the model and 0.36 GB for its
+audio projector, 1.83 GB in all. `earshot download` fetches both from pinned revisions on Hugging
+Face, checks their SHA-256 and puts them in `~/Library/Application Support/earshot`. That command
+is the only one that uses the network; dictation and the commands below run entirely on this Mac.
+
+Once loaded the model transcribes a few seconds of speech in about 140 ms and takes about 2.3 GB of
+memory. Loading it takes about a second: Earshot starts when you press the talk key and frees it
+after the idle time set by `unload_after_minutes` (30 minutes by default).
 
 ## Commands
 

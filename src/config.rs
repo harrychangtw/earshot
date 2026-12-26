@@ -40,7 +40,7 @@ impl Config {
         }
     }
 
-    /// The vocabulary as the text Whisper is told came before, or `None` without any.
+    /// The vocabulary as the text the model is given as context, or `None` without any.
     pub fn prompt(&self) -> Option<String> {
         (!self.vocabulary.is_empty()).then(|| {
             // A NUL would end the C string early.

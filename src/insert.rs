@@ -36,7 +36,8 @@ struct Saved {
 
 thread_local! {
     static SAVED: RefCell<Option<Saved>> = const { RefCell::new(None) };
-    /// The last transcript, if it could not be typed. In memory only.
+    /// The last transcript kept for "Copy last dictation": one that could not be typed, or one
+    /// that was put on the clipboard without typing. In memory only.
     static UNSENT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -47,17 +48,19 @@ pub fn front_app() -> Option<i32> {
 }
 
 /// Inserts `text` at the cursor of the focused app. If that is no longer `target`, or
-/// typing is protected, the clipboard is not touched and `text` is kept for `copy_unsent`.
-pub fn insert(text: &str, target: Option<i32>, _: MainThreadMarker) -> Result<(), Problem> {
+/// typing is protected, the text is copied to the clipboard instead and kept for `copy_unsent`.
+pub fn insert(text: &str, target: Option<i32>, mtm: MainThreadMarker) -> Result<(), Problem> {
     let blocked = if unsafe { IsSecureEventInputEnabled() } {
         Some(Problem::SecureInput)
     } else {
         (front_app() != target).then_some(Problem::AppChanged)
     };
-    UNSENT.set(blocked.is_some().then(|| text.to_owned()));
     if let Some(problem) = blocked {
+        // If the clipboard refuses the text too, say that rather than claim it was copied.
+        copy_only(text, mtm)?;
         return Err(problem);
     }
+    UNSENT.set(None);
     let board = NSPasteboard::generalPasteboard();
     let earlier = SAVED.take();
     let items = match earlier {
@@ -65,10 +68,7 @@ pub fn insert(text: &str, target: Option<i32>, _: MainThreadMarker) -> Result<()
         Some(s) if s.count == board.changeCount() => s.items,
         _ => copy_items(&board),
     };
-    // This Mac only: the plain call would offer the transcript to the user's other devices.
-    board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-    let string = NSString::from_str(text);
-    let written = board.setString_forType(&string, unsafe { NSPasteboardTypeString });
+    let written = write_text(&board, text);
     board.setString_forType(&NSString::from_str(""), &NSString::from_str(TRANSIENT));
 
     let count = board.changeCount();
@@ -83,6 +83,30 @@ pub fn insert(text: &str, target: Option<i32>, _: MainThreadMarker) -> Result<()
     pasted
 }
 
+/// Puts `text` on the clipboard without typing it and keeps it for "Copy last dictation". It
+/// stays there like any copy the user made: no saved clipboard, no restore, no transient mark.
+pub fn copy_only(text: &str, _: MainThreadMarker) -> Result<(), Problem> {
+    copy_to(&NSPasteboard::generalPasteboard(), text)
+}
+
+/// As `copy_only`, on a chosen board.
+fn copy_to(board: &NSPasteboard, text: &str) -> Result<(), Problem> {
+    let written = write_text(board, text);
+    UNSENT.set(Some(text.to_owned()));
+    if written {
+        Ok(())
+    } else {
+        Err(Problem::Failed("the clipboard refused the text".into()))
+    }
+}
+
+/// Writes `text` as the board's only item, for this Mac only, and says whether it was set.
+fn write_text(board: &NSPasteboard, text: &str) -> bool {
+    // This Mac only: the plain call would offer the text to the user's other devices.
+    board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+}
+
 /// Whether a transcript is waiting to be copied.
 pub fn has_unsent() -> bool {
     UNSENT.with_borrow(Option::is_some)
@@ -91,11 +115,7 @@ pub fn has_unsent() -> bool {
 /// Puts the waiting transcript on the clipboard, because the user asked for it.
 pub fn copy_unsent() {
     if let Some(text) = UNSENT.take() {
-        let board = NSPasteboard::generalPasteboard();
-        board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-        board.setString_forType(&NSString::from_str(&text), unsafe {
-            NSPasteboardTypeString
-        });
+        write_text(&NSPasteboard::generalPasteboard(), &text);
     }
 }
 
@@ -262,5 +282,26 @@ mod tests {
         write(&board, "copied by the user");
         put_back(&board, Saved { items, count });
         assert_eq!(read(&board).as_deref(), Some("copied by the user"));
+    }
+
+    #[test]
+    fn the_write_helper_replaces_the_board() {
+        let board = board("before");
+        assert!(write_text(&board, "transcript"));
+        assert_eq!(read(&board).as_deref(), Some("transcript"));
+    }
+
+    #[test]
+    fn copy_only_leaves_the_text_and_keeps_it_for_the_menu() {
+        let board = board("before");
+        assert_eq!(copy_to(&board, "transcript"), Ok(()));
+        assert_eq!(read(&board).as_deref(), Some("transcript"));
+        // No transient mark: it is a real copy, not a paste on its way back.
+        assert!(
+            board
+                .stringForType(&NSString::from_str(TRANSIENT))
+                .is_none()
+        );
+        assert_eq!(UNSENT.with_borrow(Clone::clone), Some("transcript".into()));
     }
 }
