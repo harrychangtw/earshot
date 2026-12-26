@@ -13,6 +13,9 @@ use std::time::Instant;
 /// Receives each command with the moment its key event reached the tap.
 pub type Sink = Box<dyn Fn(Command, Instant) + Send + Sync>;
 
+/// Stands for a mouse button among key codes, which end at 127.
+const MOUSE: u16 = u16::MAX;
+
 /// Marks the key events earshot posts itself, which the tap lets through unread.
 pub const OWN_EVENT: i64 = 0x6561_7273;
 
@@ -46,6 +49,13 @@ fn input_of(ty: u32, key: u16, repeat: bool, flags: u64) -> Option<Input> {
         }),
         // Another modifier, pressed or released: either way the hold is a shortcut now.
         kCGEventFlagsChanged => Some(Input::Down { key, repeat: false }),
+        // Option-click and Option-drag.
+        kCGEventLeftMouseDown | kCGEventRightMouseDown | kCGEventOtherMouseDown => {
+            Some(Input::Down {
+                key: MOUSE,
+                repeat: false,
+            })
+        }
         _ => None,
     }
 }
@@ -112,7 +122,10 @@ pub fn start(sink: Sink) -> bool {
         .spawn(move || unsafe {
             let mask = (1u64 << kCGEventKeyDown)
                 | (1u64 << kCGEventKeyUp)
-                | (1u64 << kCGEventFlagsChanged);
+                | (1u64 << kCGEventFlagsChanged)
+                | (1u64 << kCGEventLeftMouseDown)
+                | (1u64 << kCGEventRightMouseDown)
+                | (1u64 << kCGEventOtherMouseDown);
             let tap = CGEventTapCreate(
                 kCGSessionEventTap,
                 kCGHeadInsertEventTap,
@@ -162,6 +175,23 @@ mod tests {
             assert_eq!(
                 input_of(kCGEventFlagsChanged, RIGHT_OPTION, false, RIGHT | other),
                 Some(Input::TalkDown { chord: true })
+            );
+        }
+    }
+
+    #[test]
+    fn a_click_counts_as_a_key() {
+        for button in [
+            kCGEventLeftMouseDown,
+            kCGEventRightMouseDown,
+            kCGEventOtherMouseDown,
+        ] {
+            assert_eq!(
+                input_of(button, 0, false, RIGHT),
+                Some(Input::Down {
+                    key: MOUSE,
+                    repeat: false
+                })
             );
         }
     }

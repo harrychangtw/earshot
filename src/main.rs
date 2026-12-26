@@ -19,6 +19,9 @@ mod writer;
 const USAGE: &str = "usage: earshot [download | transcribe WAV... | bench WAV [RUNS]]";
 
 fn main() {
+    // Without this ggml wakes the GPU driver twice a second for minutes after each dictation.
+    // SAFETY: no other thread runs yet.
+    unsafe { std::env::set_var("GGML_METAL_NO_RESIDENCY", "1") };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args.as_slice() {

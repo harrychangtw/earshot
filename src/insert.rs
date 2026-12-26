@@ -24,6 +24,9 @@ const RESTORE_AFTER: Duration = Duration::from_millis(1500);
 /// Tells clipboard managers not to keep the transcript (nspasteboard.org).
 const TRANSIENT: &str = "org.nspasteboard.TransientType";
 
+/// Marks a password on the clipboard (nspasteboard.org).
+const CONCEALED: &str = "org.nspasteboard.ConcealedType";
+
 /// The user's clipboard while a transcript is on it.
 struct Saved {
     items: Vec<Retained<NSPasteboardItem>>,
@@ -115,7 +118,11 @@ fn put_back(board: &NSPasteboard, saved: Saved) {
     if board.changeCount() != saved.count {
         return;
     }
-    board.clearContents();
+    // This Mac only: the items may have been, and there is no telling.
+    board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+    if saved.items.iter().any(|i| is_concealed(i)) {
+        return;
+    }
     let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = saved
         .items
         .into_iter()
@@ -124,6 +131,12 @@ fn put_back(board: &NSPasteboard, saved: Saved) {
     if !items.is_empty() {
         board.writeObjects(&NSArray::from_retained_slice(&items));
     }
+}
+
+/// Whether a password manager marked the item. It is not put back: that would count as a new copy,
+/// which the manager no longer clears after its delay.
+fn is_concealed(item: &NSPasteboardItem) -> bool {
+    item.types().iter().any(|t| t.to_string() == CONCEALED)
 }
 
 /// Copies every item in every type: an item cannot be written back once the board is cleared.
@@ -224,6 +237,17 @@ mod tests {
         let board = board("transcript");
         let count = board.changeCount();
         let items = Vec::new();
+        put_back(&board, Saved { items, count });
+        assert_eq!(read(&board), None);
+    }
+
+    #[test]
+    fn a_password_is_cleared_and_not_put_back() {
+        let board = board("secret");
+        board.setString_forType(&NSString::from_str(""), &NSString::from_str(CONCEALED));
+        let items = copy_items(&board);
+        write(&board, "transcript");
+        let count = board.changeCount();
         put_back(&board, Saved { items, count });
         assert_eq!(read(&board), None);
     }

@@ -11,6 +11,7 @@ publish = false
 block2 = "0.6"
 dispatch2 = "0.3"
 hound = "3.5"
+libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"

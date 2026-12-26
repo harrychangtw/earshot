@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 const ACCESSIBILITY: &str =
     "Accessibility is off. System Settings > Privacy & Security > Accessibility: turn on Earshot";
 
-/// How long after the Accessibility switch moves the answer is read.
-const SETTLE: Duration = Duration::from_millis(300);
+/// When the answer is read after the Accessibility switch moves: it can lag the notification.
+const SETTLE_MS: [u64; 4] = [300, 1000, 3000, 10_000];
 const TRUST_RECHECK: Duration = Duration::from_secs(60);
 
 struct Screen {
@@ -113,6 +113,7 @@ impl Stage for Mac {
 /// Runs until Quit.
 pub fn run() {
     let mtm = MainThreadMarker::new().expect("main thread");
+    quit_on_signals();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     SCREEN.set(Some(Screen {
@@ -157,21 +158,45 @@ fn restore_at_quit() {
     }
 }
 
+/// Makes `kill` and Ctrl-C quit the ordinary way. Call before any thread starts: each new thread
+/// inherits the blocked signals, which leaves them to the one that waits here.
+fn quit_on_signals() {
+    // SAFETY: plain POSIX calls on a local, initialised set.
+    let set = unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    std::thread::Builder::new()
+        .name("earshot-signals".into())
+        .spawn(move || {
+            let mut signal = 0;
+            if unsafe { libc::sigwait(&set, &mut signal) } == 0 {
+                quit();
+            }
+        })
+        .expect("a thread");
+}
+
 /// Watches the Accessibility switch. Turned off while the tap runs, earshot must quit at once: a
 /// tap without its grant can hold up the whole keyboard. Every change is also sent to the
 /// returned channel.
 fn watch_accessibility() -> Receiver<()> {
     let (changed, changes) = channel();
     let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-        let changed = changed.clone();
-        // The notification can come a moment before the answer changes.
-        let when = DispatchTime::try_from(SETTLE).unwrap_or(DispatchTime::NOW);
-        let _ = DispatchQueue::main().after(when, move || {
-            if tap::running() && !tap::trusted() {
-                quit();
-            }
-            let _ = changed.send(());
-        });
+        for ms in SETTLE_MS {
+            let changed = changed.clone();
+            let when = DispatchTime::try_from(Duration::from_millis(ms));
+            let _ = DispatchQueue::main().after(when.unwrap_or(DispatchTime::NOW), move || {
+                if tap::running() && !tap::trusted() {
+                    quit();
+                }
+                let _ = changed.send(());
+            });
+        }
     });
     // SAFETY: called on the main thread, where distributed notifications arrive. The observer
     // lives as long as the app.

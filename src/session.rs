@@ -77,6 +77,8 @@ pub struct Session<S> {
     /// Number of the latest recording.
     id: u64,
     recording: bool,
+    /// The last recording was cut off at the cap.
+    capped: bool,
 }
 
 impl<S: Stage> Session<S> {
@@ -85,6 +87,7 @@ impl<S: Stage> Session<S> {
             stage,
             id: 0,
             recording: false,
+            capped: false,
         }
     }
 
@@ -95,6 +98,7 @@ impl<S: Stage> Session<S> {
                 match self.stage.open(self.id) {
                     Ok(()) => {
                         self.recording = true;
+                        self.capped = false;
                         self.stage.show(Status::Listening);
                     }
                     Err(problem) => self.report(&problem),
@@ -107,10 +111,17 @@ impl<S: Stage> Session<S> {
                 self.stage.show(Status::Idle);
             }
             Event::Key(..) => {}
-            Event::Full(id) if self.recording && id == self.id => self.finish(Instant::now()),
+            Event::Full(id) if self.recording && id == self.id => {
+                self.capped = true;
+                self.finish(Instant::now());
+            }
             Event::Full(_) => {}
             // The next recording already has the overlay.
             Event::Done(_) if self.recording => {}
+            Event::Done(Ok(())) if self.capped => self.stage.show(Status::Message {
+                text: "Stopped at 60 seconds, the longest recording".into(),
+                beep: false,
+            }),
             Event::Done(Ok(())) => self.stage.show(Status::Idle),
             Event::Done(Err(problem)) => self.report(&problem),
         }
@@ -242,6 +253,8 @@ mod tests {
         s.on(Event::Full(1));
         s.on(key(Command::Finish));
         assert_eq!(s.stage.transcribed, [MAX_SAMPLES]);
+        s.on(Event::Done(Ok(())));
+        assert!(matches!(s.stage.shown.last(), Some(Status::Message { .. })));
     }
 
     #[test]

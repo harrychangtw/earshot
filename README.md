@@ -4,13 +4,15 @@ Local system-wide dictation for macOS. Hold right Option, talk, let go: the text
 cursor of whatever app has the keyboard. Nothing is sent anywhere, and Enter is never pressed.
 
 - **Hold right Option** to talk, up to 60 seconds. **Esc** cancels.
-- Right Option with another key still works as a modifier and records nothing.
+- Right Option with another key or a click still works as a modifier and records nothing.
 - The microphone is open only while the key is held. Sound stays in memory and is dropped after
   transcription; no file is written and nothing said is logged.
 - The text goes in through the clipboard and Cmd+V, and your clipboard comes back 1.5 seconds
   later. Clipboard managers are told to skip it, and it is not shared with your other devices. If
   another app has come to the front in the meantime nothing is typed, and the menu-bar microphone
   offers "Copy last dictation".
+- A copied password, if its app marked it as one, is cleared after a dictation instead of coming
+  back. A crash within those 1.5 seconds leaves the dictated text on the clipboard.
 - In a password field, or anywhere else macOS protects typing, nothing is inserted.
 
 English only. Needs an Apple silicon Mac with macOS 14 or later.
