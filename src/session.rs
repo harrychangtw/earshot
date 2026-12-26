@@ -1,8 +1,9 @@
 //! One dictation after another: what happens at each key command, at the cap and when a
 //! transcript is done. The microphone, the model and the screen sit behind `Stage`.
 
-use crate::audio::{SAMPLE_RATE, has_speech};
+use crate::audio::{MAX_SAMPLES, SAMPLE_RATE, has_speech};
 use crate::hotkey::Command;
+use std::collections::VecDeque;
 use std::time::Instant;
 
 /// Shorter recordings are taps, not talking: they end without a message.
@@ -42,9 +43,11 @@ impl Problem {
                 std::env::current_exe().unwrap_or_default().display()
             ),
             Problem::SecureInput => {
-                "Typing is protected here, nothing typed. The menu-bar microphone has the text".into()
+                "Typing is protected here, nothing typed. Copied to clipboard.".into()
             }
-            Problem::AppChanged => "Another app is in front, nothing typed. The menu-bar microphone has the text".into(),
+            Problem::AppChanged => {
+                "Another app is in front, nothing typed. Copied to clipboard.".into()
+            }
             Problem::Failed(why) => format!("Dictation failed: {why}"),
         }
     }
@@ -69,8 +72,9 @@ pub trait Stage {
     fn open(&mut self, id: u64) -> Result<(), Problem>;
     /// Closes the microphone and returns the sound.
     fn close(&mut self) -> Vec<f32>;
-    /// Transcribes and inserts, then reports `Event::Done`.
-    fn transcribe(&mut self, samples: Vec<f32>, released: Instant);
+    /// Transcribes and inserts, or only copies to the clipboard when `copy`, then reports
+    /// `Event::Done`.
+    fn transcribe(&mut self, samples: Vec<f32>, released: Instant, copy: bool);
     fn show(&mut self, status: Status);
 }
 
@@ -81,8 +85,9 @@ pub struct Session<S> {
     recording: bool,
     /// The last recording was cut off at the cap.
     capped: bool,
-    /// Transcripts not done yet.
-    writing: usize,
+    /// Transcripts not done yet, oldest first: `true` when only going to the clipboard. `Done`
+    /// reports them in the same order.
+    pending: VecDeque<bool>,
 }
 
 impl<S: Stage> Session<S> {
@@ -92,14 +97,16 @@ impl<S: Stage> Session<S> {
             id: 0,
             recording: false,
             capped: false,
-            writing: 0,
+            pending: VecDeque::new(),
         }
     }
 
     pub fn on(&mut self, event: Event) {
-        if matches!(event, Event::Done(_)) {
-            self.writing -= 1;
-        }
+        let copied = if matches!(event, Event::Done(_)) {
+            self.pending.pop_front().unwrap_or(false)
+        } else {
+            false
+        };
         match event {
             Event::Key(Command::Start, _) if !self.recording => {
                 self.id += 1;
@@ -112,7 +119,8 @@ impl<S: Stage> Session<S> {
                     Err(problem) => self.report(&problem),
                 }
             }
-            Event::Key(Command::Finish, at) if self.recording => self.finish(at),
+            Event::Key(Command::Finish, at) if self.recording => self.finish(at, false),
+            Event::Key(Command::Interrupt, at) if self.recording => self.finish(at, true),
             Event::Key(Command::Cancel, _) if self.recording => {
                 self.recording = false;
                 self.stage.close();
@@ -121,13 +129,17 @@ impl<S: Stage> Session<S> {
             Event::Key(..) => {}
             Event::Full(id) if self.recording && id == self.id => {
                 self.capped = true;
-                self.finish(Instant::now());
+                self.finish(Instant::now(), false);
             }
             Event::Full(_) => {}
             // A later recording already has the overlay.
-            Event::Done(_) if self.recording || self.writing > 0 => {}
+            Event::Done(_) if self.recording || !self.pending.is_empty() => {}
             Event::Done(Ok(())) if self.capped => self.stage.show(Status::Message {
                 text: "Stopped at 60 seconds, the longest recording".into(),
+                beep: false,
+            }),
+            Event::Done(Ok(())) if copied => self.stage.show(Status::Message {
+                text: "Copied to clipboard".into(),
                 beep: false,
             }),
             Event::Done(Ok(())) => self.stage.show(Status::Idle),
@@ -135,17 +147,19 @@ impl<S: Stage> Session<S> {
         }
     }
 
-    fn finish(&mut self, at: Instant) {
+    fn finish(&mut self, at: Instant, copy: bool) {
         self.recording = false;
         let samples = self.stage.close();
+        // `Event::Full` may still be on its way: the sound itself says the cap was reached.
+        self.capped = samples.len() >= MAX_SAMPLES;
         if samples.len() < TAP {
             self.stage.show(Status::Idle);
         } else if !has_speech(&samples) {
             self.report(&Problem::NoSpeech);
         } else {
-            self.writing += 1;
+            self.pending.push_back(copy);
             self.stage.show(Status::Writing);
-            self.stage.transcribe(samples, at);
+            self.stage.transcribe(samples, at, copy);
         }
     }
 
@@ -160,7 +174,6 @@ impl<S: Stage> Session<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::MAX_SAMPLES;
 
     #[derive(Default)]
     struct Fake {
@@ -168,6 +181,8 @@ mod tests {
         refuse: Option<Problem>,
         open: bool,
         transcribed: Vec<usize>,
+        /// Whether each transcription was told to copy only.
+        copies: Vec<bool>,
         shown: Vec<Status>,
     }
 
@@ -186,8 +201,9 @@ mod tests {
             assert!(std::mem::take(&mut self.open));
             self.sound.clone()
         }
-        fn transcribe(&mut self, samples: Vec<f32>, _: Instant) {
+        fn transcribe(&mut self, samples: Vec<f32>, _: Instant, copy: bool) {
             self.transcribed.push(samples.len());
+            self.copies.push(copy);
         }
         fn show(&mut self, status: Status) {
             self.shown.push(status);
@@ -219,10 +235,89 @@ mod tests {
         s.on(key(Command::Finish));
         s.on(Event::Done(Ok(())));
         assert_eq!(s.stage.transcribed, [SAMPLE_RATE]);
+        assert_eq!(s.stage.copies, [false]);
         assert_eq!(
             s.stage.shown,
             [Status::Listening, Status::Writing, Status::Idle]
         );
+    }
+
+    #[test]
+    fn interrupt_transcribes_to_clipboard() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        assert_eq!(s.stage.transcribed, [SAMPLE_RATE]);
+        assert_eq!(s.stage.copies, [true]);
+        s.on(Event::Done(Ok(())));
+        assert_eq!(
+            s.stage.shown,
+            [
+                Status::Listening,
+                Status::Writing,
+                Status::Message {
+                    text: "Copied to clipboard".into(),
+                    beep: false
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tap_interrupt_ends_quietly() {
+        let mut s = session(0.1, TAP - 1);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        assert!(s.stage.transcribed.is_empty());
+        assert_eq!(s.stage.shown, [Status::Listening, Status::Idle]);
+    }
+
+    #[test]
+    fn a_silent_interrupt_says_no_speech() {
+        let mut s = session(0.001, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        assert!(s.stage.transcribed.is_empty());
+        assert_eq!(s.stage.shown[1], message(Problem::NoSpeech));
+    }
+
+    #[test]
+    fn an_interrupt_done_while_talking_again_is_not_announced() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        s.on(key(Command::Start));
+        s.on(Event::Done(Ok(())));
+        s.on(key(Command::Finish));
+        s.on(Event::Done(Ok(())));
+        assert_eq!(s.stage.copies, [true, false]);
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+    }
+
+    #[test]
+    fn a_failed_interrupt_does_not_mark_the_next_dictation_copied() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        s.on(Event::Done(Err(Problem::Failed("model".into()))));
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        s.on(Event::Done(Ok(())));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+    }
+
+    #[test]
+    fn an_interrupt_at_the_cap_still_says_it_stopped_at_60_seconds() {
+        let mut s = session(0.1, MAX_SAMPLES);
+        s.on(key(Command::Start));
+        s.on(key(Command::Interrupt));
+        s.on(Event::Full(1));
+        assert_eq!(s.stage.copies, [true]);
+        s.on(Event::Done(Ok(())));
+        assert!(matches!(
+            s.stage.shown.last(),
+            Some(Status::Message { text, .. }) if text.contains("60 seconds")
+        ));
     }
 
     #[test]

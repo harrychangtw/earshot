@@ -105,11 +105,12 @@ impl Stage for Mac {
         self.recording.take().map(|r| r.take()).unwrap_or_default()
     }
 
-    fn transcribe(&mut self, samples: Vec<f32>, released: Instant) {
+    fn transcribe(&mut self, samples: Vec<f32>, released: Instant, copy: bool) {
         let _ = self.jobs.send(Job::Write {
             samples,
             released,
-            target: front_app(),
+            target: if copy { None } else { front_app() },
+            copy,
         });
     }
 
