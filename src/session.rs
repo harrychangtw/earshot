@@ -56,6 +56,8 @@ pub enum Status {
     Idle,
     Listening,
     Writing,
+    /// A transcript was typed: the pill folds into a check and leaves by itself.
+    Done,
     /// A short message that goes away by itself; `beep` when something needs attention.
     Message {
         text: String,
@@ -130,7 +132,7 @@ impl<S: Stage> Session<S> {
                 text: "Stopped at 60 seconds, the longest recording".into(),
                 beep: false,
             }),
-            Event::Done(Ok(())) => self.stage.show(Status::Idle),
+            Event::Done(Ok(())) => self.stage.show(Status::Done),
             Event::Done(Err(problem)) => self.report(&problem),
         }
     }
@@ -221,7 +223,7 @@ mod tests {
         assert_eq!(s.stage.transcribed, [SAMPLE_RATE]);
         assert_eq!(
             s.stage.shown,
-            [Status::Listening, Status::Writing, Status::Idle]
+            [Status::Listening, Status::Writing, Status::Done]
         );
     }
 
@@ -263,7 +265,11 @@ mod tests {
         s.on(key(Command::Finish));
         assert_eq!(s.stage.transcribed, [MAX_SAMPLES]);
         s.on(Event::Done(Ok(())));
-        assert!(matches!(s.stage.shown.last(), Some(Status::Message { .. })));
+        let message = Status::Message {
+            text: "Stopped at 60 seconds, the longest recording".into(),
+            beep: false,
+        };
+        assert_eq!(s.stage.shown.last(), Some(&message));
     }
 
     #[test]
@@ -297,7 +303,7 @@ mod tests {
         s.on(Event::Done(Ok(())));
         assert_eq!(s.stage.shown.last(), Some(&Status::Writing));
         s.on(Event::Done(Ok(())));
-        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
     }
 
     #[test]

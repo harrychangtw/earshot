@@ -1,7 +1,9 @@
 //! The small glass pill near the bottom of the screen: a waveform while listening and writing, or
-//! a short message. It never takes focus or clicks. Main thread only.
+//! a short message, and a check when a dictation has landed. It never takes focus or clicks.
+//! Main thread only.
 
 use crate::audio;
+use crate::check::Done;
 use crate::session::Status;
 use crate::waveform::{self, WAVE_PADDING, Waveform};
 use block2::RcBlock;
@@ -15,22 +17,26 @@ use objc2_app_kit::{
     NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSTimer};
-use objc2_quartz_core::CATransaction;
+use objc2_quartz_core::{CALayer, CATransaction};
+use std::cell::Cell;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::time::Duration;
 
-const HEIGHT: f64 = 40.0;
+pub(crate) const HEIGHT: f64 = 40.0;
 /// Side padding around a message.
 const PADDING: f64 = 22.0;
 /// Distance from the bottom of the usable screen.
 const BOTTOM: f64 = 48.0;
 /// Width of the line around the capsule.
-const OUTLINE: f64 = 2.0;
+pub(crate) const OUTLINE: f64 = 2.0;
 /// The outline colour, #181818.
 const OUTLINE_RED_GREEN_BLUE: f64 = 24.0 / 255.0;
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
 /// Seconds between waveform steps. The timer runs only while the microphone is open.
 const TICK: f64 = 0.05;
+/// Seconds the bars take to fall into the capsule's centre at the end of a dictation.
+const COLLAPSE: f64 = 0.12;
 
 /// What the overlay calls back on the main thread, where its owner can reach it.
 #[derive(Clone, Copy)]
@@ -46,6 +52,11 @@ pub struct Overlay {
     waveform: Waveform,
     label: Retained<NSTextField>,
     timer: Option<Retained<NSTimer>>,
+    check: Rc<crate::check::Check>,
+    /// What the capsule shows, which fades at the end of a dictation.
+    glass: Retained<CALayer>,
+    /// The number of the status shown last, shared with the finishes still to come.
+    live: Rc<Cell<u64>>,
     hooks: Hooks,
     /// Counts status changes, so a message's timer never hides what came after it.
     shown: u64,
@@ -97,6 +108,14 @@ impl Overlay {
         if let Some(layer) = tint.layer() {
             layer.addSublayer(&waveform.layer);
         }
+        let check = Rc::new(crate::check::Check::new(NSPoint::new(
+            frame.size.width / 2.0,
+            HEIGHT / 2.0,
+        )));
+        let glass = tint
+            .layer()
+            .expect("the tint view draws its background in a layer");
+        glass.addSublayer(&check.layer);
         let label = NSTextField::labelWithString(&NSString::new(), mtm);
         label.setFont(Some(&NSFont::systemFontOfSize(13.0)));
         label.setTextColor(Some(&NSColor::whiteColor()));
@@ -105,6 +124,9 @@ impl Overlay {
             panel,
             waveform,
             label,
+            check,
+            glass,
+            live: Rc::new(Cell::new(0)),
             timer: None,
             hooks,
             shown: 0,
@@ -114,11 +136,35 @@ impl Overlay {
     /// Shows `status`. A message leaves by itself.
     pub fn show(&mut self, status: &Status) {
         self.shown += 1;
+        self.live.set(self.shown);
+        // Whatever a finish in flight left behind is undone before anything else is shown.
+        if !matches!(status, Status::Done) {
+            self.check.reset();
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            self.glass.removeAllAnimations();
+            self.glass.setOpacity(1.0);
+            CATransaction::commit();
+        }
         if let Some(timer) = self.timer.take() {
             timer.invalidate();
         }
         match status {
             Status::Idle => self.panel.orderOut(None),
+            Status::Done => {
+                self.waveform.clear();
+                self.present(None);
+                self.waveform.collapse(COLLAPSE);
+                Done::new(
+                    Retained::clone(&self.panel),
+                    Retained::clone(&self.glass),
+                    Retained::clone(&self.waveform.layer),
+                    Rc::clone(&self.check),
+                    Rc::clone(&self.live),
+                    self.shown,
+                )
+                .start();
+            }
             Status::Listening => {
                 self.waveform.clear();
                 self.present(None);
