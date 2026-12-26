@@ -17,6 +17,8 @@ pub enum Job {
     Write {
         samples: Vec<f32>,
         released: Instant,
+        /// The app in front at the release.
+        target: Option<i32>,
     },
 }
 
@@ -59,7 +61,11 @@ impl Writer {
                         eprintln!("earshot: {e}");
                     }
                 }
-                Ok(Job::Write { samples, released }) => self.write(samples, released),
+                Ok(Job::Write {
+                    samples,
+                    released,
+                    target,
+                }) => self.write(samples, released, target),
                 Err(RecvTimeoutError::Timeout) => self.model = None,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -75,7 +81,7 @@ impl Writer {
         self.model.as_mut().ok_or_else(|| "no model".into())
     }
 
-    fn write(&mut self, samples: Vec<f32>, released: Instant) {
+    fn write(&mut self, samples: Vec<f32>, released: Instant, target: Option<i32>) {
         let transcript = self.warm().and_then(|m| m.transcribe(&samples));
         let text = match transcript {
             Ok(raw) => text::finish(&raw, &self.replacements).ok_or(Problem::NoSpeech),
@@ -85,7 +91,7 @@ impl Writer {
         let events = self.events.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("the main queue");
-            let done = text.and_then(|t| insert(&t, mtm));
+            let done = text.and_then(|t| insert(&t, target, mtm));
             // Times only: what was said is never logged.
             eprintln!(
                 "earshot: {seconds:.1} s of sound, {} {} ms after release",

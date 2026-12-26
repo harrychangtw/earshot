@@ -2,7 +2,7 @@
 
 use crate::audio::read_wav;
 use crate::config::Config;
-use crate::insert::insert;
+use crate::insert::{front_app, insert};
 use crate::model::Model;
 use crate::text;
 use objc2::rc::Retained;
@@ -42,7 +42,7 @@ pub fn run(wav: &str, runs: usize) -> Result<(), String> {
         let raw = model.transcribe(&samples)?;
         let text = text::finish(&raw, &replacements).ok_or("no speech in the file")?;
         let transcribed = released.elapsed();
-        insert(&text, mtm).map_err(|p| p.message())?;
+        insert(&text, front_app(), mtm).map_err(|p| p.message())?;
         if !pump(&app, PASTE_TIMEOUT, || view.string().length() > 0) {
             return Err("the paste did not arrive".into());
         }

@@ -24,6 +24,8 @@ pub enum Problem {
     MicrophoneDenied,
     ModelMissing,
     SecureInput,
+    /// Another app came to the front before the text was ready.
+    AppChanged,
     Failed(String),
 }
 
@@ -40,6 +42,7 @@ impl Problem {
                 std::env::current_exe().unwrap_or_default().display()
             ),
             Problem::SecureInput => "A password field has the keyboard, nothing typed".into(),
+            Problem::AppChanged => "Another app is in front. The text is on the clipboard".into(),
             Problem::Failed(why) => format!("Dictation failed: {why}"),
         }
     }

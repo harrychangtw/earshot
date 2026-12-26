@@ -8,15 +8,19 @@ use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker};
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardTypeString,
+    NSPasteboardWriting, NSWorkspace,
+};
 use objc2_foundation::{NSArray, NSString};
 use std::cell::RefCell;
 use std::time::Duration;
 
 /// Virtual key code of V on the layouts macOS uses for shortcuts.
 const KEY_V: u16 = 9;
-/// How long the focused app has to read the clipboard before the old one returns.
-const RESTORE_AFTER: Duration = Duration::from_millis(500);
+/// How long the focused app has to read the clipboard before the old one returns. Generous: a
+/// busy app that reads late would paste the user's own clipboard.
+const RESTORE_AFTER: Duration = Duration::from_millis(1500);
 /// Tells clipboard managers not to keep the transcript (nspasteboard.org).
 const TRANSIENT: &str = "org.nspasteboard.TransientType";
 
@@ -31,8 +35,15 @@ thread_local! {
     static SAVED: RefCell<Option<Saved>> = const { RefCell::new(None) };
 }
 
-/// Inserts `text` at the cursor of the focused app.
-pub fn insert(text: &str, _: MainThreadMarker) -> Result<(), Problem> {
+/// The process in front, which gets what is typed.
+pub fn front_app() -> Option<i32> {
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    Some(app.processIdentifier())
+}
+
+/// Inserts `text` at the cursor of the focused app. If that is no longer `target`, `text` stays
+/// on the clipboard instead.
+pub fn insert(text: &str, target: Option<i32>, _: MainThreadMarker) -> Result<(), Problem> {
     if unsafe { IsSecureEventInputEnabled() } {
         return Err(Problem::SecureInput);
     }
@@ -43,10 +54,14 @@ pub fn insert(text: &str, _: MainThreadMarker) -> Result<(), Problem> {
         Some(s) if s.count == board.changeCount() => s.items,
         _ => copy_items(&board),
     };
-    board.clearContents();
+    // This Mac only: the plain call would offer the transcript to the user's other devices.
+    board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
     let string = NSString::from_str(text);
     let written = board.setString_forType(&string, unsafe { NSPasteboardTypeString });
     board.setString_forType(&NSString::from_str(""), &NSString::from_str(TRANSIENT));
+    if written && front_app() != target {
+        return Err(Problem::AppChanged);
+    }
     let count = board.changeCount();
     SAVED.set(Some(Saved { items, count }));
     let pasted = if written {
@@ -66,6 +81,13 @@ fn restore(count: isize) {
         return;
     };
     put_back(&NSPasteboard::generalPasteboard(), saved);
+}
+
+/// Gives the old clipboard back now, because earshot is about to quit.
+pub fn restore_now() {
+    if let Some(saved) = SAVED.take() {
+        put_back(&NSPasteboard::generalPasteboard(), saved);
+    }
 }
 
 fn put_back(board: &NSPasteboard, saved: Saved) {
