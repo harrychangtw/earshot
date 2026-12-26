@@ -25,7 +25,7 @@ Needs Rust 1.88 or later, CMake and Xcode Command Line Tools.
 ```sh
 ./bundle.sh                                                  # makes target/Earshot.app
 rm -rf /Applications/Earshot.app && cp -R target/Earshot.app /Applications/
-/Applications/Earshot.app/Contents/MacOS/earshot download    # the model, once, 574 MB
+/Applications/Earshot.app/Contents/MacOS/earshot download    # the models, once, 1.83 GB
 open /Applications/Earshot.app
 ```
 
@@ -80,10 +80,14 @@ model stays in memory.
 
 ## Model
 
-Whisper large-v3-turbo, 5-bit, through whisper.cpp on the GPU. `earshot download` fetches it from a
-pinned revision on Hugging Face, checks its SHA-256 and puts it in
-`~/Library/Application Support/earshot`. That command is the only one that uses the network;
-dictation and the commands below run entirely on this Mac.
+Qwen3-ASR 1.7B, 5-bit, through llama.cpp on the GPU: 1.47 GB for the model and 0.36 GB for its
+audio projector, 1.83 GB in all. `earshot download` fetches both from pinned revisions on Hugging
+Face, checks their SHA-256 and puts them in `~/Library/Application Support/earshot`. That command
+is the only one that uses the network; dictation and the commands below run entirely on this Mac.
+
+Once loaded the model transcribes a few seconds of speech in about 140 ms and takes about 2.3 GB of
+memory. Loading it takes about a second: Earshot starts when you press the talk key and frees it
+after the idle time set by `unload_after_minutes` (30 minutes by default).
 
 ## Commands
 
