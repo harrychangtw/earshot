@@ -144,7 +144,8 @@ fn chat_prompt(glossary: Option<&str>) -> String {
 }
 
 /// What the model may write before the transcript: a thinking block around its guess at the
-/// language, or `language English<asr_text>`. Returns the transcript alone.
+/// language, or `language English<asr_text>`. Returns the transcript alone, or "" when generation
+/// stopped inside a thinking block.
 fn strip_prefix(raw: &str) -> &str {
     const THINK: &str = "<think>";
     const END_THINK: &str = "</think>";
@@ -152,9 +153,11 @@ fn strip_prefix(raw: &str) -> &str {
     let mut rest = raw;
     loop {
         let text = rest.trim_start();
-        if let Some(after) = text.strip_prefix(THINK)
-            && let Some(end) = after.find(END_THINK)
-        {
+        if let Some(after) = text.strip_prefix(THINK) {
+            let Some(end) = after.find(END_THINK) else {
+                // Generation stopped inside the thinking block: there is no transcript yet.
+                return "";
+            };
             rest = &after[end + END_THINK.len()..];
         } else if let Some(after) = text.strip_prefix("language ")
             && let Some(end) = after.find(ASR_TEXT)
@@ -252,16 +255,20 @@ impl Model {
         let prompt_tokens = chunks
             .eval_chunks(&mut self.mtmd, &mut self.ctx, 0, 0, n_batch, true)
             .map_err(|e| e.to_string())?;
+        let vocab = self.model.vocab();
         let mut sampler = LlamaSampler::greedy();
         let mut batch = LlamaBatch::new(1, 1);
         let mut pieces = Vec::new();
-        for n_past in prompt_tokens..prompt_tokens + MAX_NEW_TOKENS {
+        let last = prompt_tokens + MAX_NEW_TOKENS - 1;
+        for n_past in prompt_tokens..=last {
             let token = sampler.sample(&self.ctx, -1);
-            let vocab = self.model.vocab();
             if vocab.is_eog(token) {
                 break;
             }
             pieces.extend(vocab.token_to_piece(token, true, None));
+            if n_past == last {
+                break;
+            }
             batch.clear();
             batch
                 .add(token, n_past, &[0], true)
@@ -323,6 +330,8 @@ mod tests {
         assert_eq!(strip_prefix("language English<asr_text>"), "");
         assert_eq!(strip_prefix(""), "");
         assert_eq!(strip_prefix("<think>language English</think>"), "");
+        assert_eq!(strip_prefix("<think>language English"), "");
+        assert_eq!(strip_prefix("<think>\nlanguage English\n"), "");
     }
 
     #[test]
