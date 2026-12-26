@@ -9,7 +9,8 @@ cursor of whatever app has the keyboard. Nothing is sent anywhere, and Enter is 
   transcription; no file is written and nothing said is logged.
 - The text goes in through the clipboard and Cmd+V, and your clipboard comes back 1.5 seconds
   later. Clipboard managers are told to skip it, and it is not shared with your other devices. If
-  another app has come to the front in the meantime, the text stays on the clipboard instead.
+  another app has come to the front in the meantime nothing is typed, and the menu-bar microphone
+  offers "Copy last dictation".
 - In a password field, or anywhere else macOS protects typing, nothing is inserted.
 
 English only. Needs an Apple silicon Mac with macOS 14 or later.

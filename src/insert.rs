@@ -33,6 +33,8 @@ struct Saved {
 
 thread_local! {
     static SAVED: RefCell<Option<Saved>> = const { RefCell::new(None) };
+    /// The last transcript, if another app had come to the front. In memory only.
+    static UNSENT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// The process in front, which gets what is typed.
@@ -41,12 +43,17 @@ pub fn front_app() -> Option<i32> {
     Some(app.processIdentifier())
 }
 
-/// Inserts `text` at the cursor of the focused app. If that is no longer `target`, `text` stays
-/// on the clipboard instead.
+/// Inserts `text` at the cursor of the focused app. If that is no longer `target`, nothing is
+/// typed, the clipboard is not touched, and `text` is kept for `copy_unsent`.
 pub fn insert(text: &str, target: Option<i32>, _: MainThreadMarker) -> Result<(), Problem> {
     if unsafe { IsSecureEventInputEnabled() } {
         return Err(Problem::SecureInput);
     }
+    if front_app() != target {
+        UNSENT.set(Some(text.to_owned()));
+        return Err(Problem::AppChanged);
+    }
+    UNSENT.set(None);
     let board = NSPasteboard::generalPasteboard();
     let earlier = SAVED.take();
     let items = match earlier {
@@ -59,9 +66,7 @@ pub fn insert(text: &str, target: Option<i32>, _: MainThreadMarker) -> Result<()
     let string = NSString::from_str(text);
     let written = board.setString_forType(&string, unsafe { NSPasteboardTypeString });
     board.setString_forType(&NSString::from_str(""), &NSString::from_str(TRANSIENT));
-    if written && front_app() != target {
-        return Err(Problem::AppChanged);
-    }
+
     let count = board.changeCount();
     SAVED.set(Some(Saved { items, count }));
     let pasted = if written {
@@ -72,6 +77,22 @@ pub fn insert(text: &str, target: Option<i32>, _: MainThreadMarker) -> Result<()
     let when = DispatchTime::try_from(RESTORE_AFTER).unwrap_or(DispatchTime::NOW);
     let _ = DispatchQueue::main().after(when, move || restore(count));
     pasted
+}
+
+/// Whether a transcript is waiting to be copied.
+pub fn has_unsent() -> bool {
+    UNSENT.with_borrow(Option::is_some)
+}
+
+/// Puts the waiting transcript on the clipboard, because the user asked for it.
+pub fn copy_unsent() {
+    if let Some(text) = UNSENT.take() {
+        let board = NSPasteboard::generalPasteboard();
+        board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+        board.setString_forType(&NSString::from_str(&text), unsafe {
+            NSPasteboardTypeString
+        });
+    }
 }
 
 /// Gives the old clipboard back, unless a later insertion has taken over or the user copied

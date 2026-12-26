@@ -1,5 +1,7 @@
-//! The menu-bar item: a microphone that fills while listening, "Start at login" and Quit.
+//! The menu-bar item: a microphone that fills while listening, "Start at login" and Quit, and a
+//! dictation that could not be typed.
 
+use crate::insert::{copy_unsent, has_unsent};
 use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -18,11 +20,16 @@ pub struct Menu {
     _delegate: Retained<Delegate>,
 }
 
+struct Ivars {
+    copy: Retained<NSMenuItem>,
+    login: Retained<NSMenuItem>,
+}
+
 define_class!(
     // SAFETY: NSObject has no subclassing requirements, and Delegate does not implement Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Retained<NSMenuItem>]
+    #[ivars = Ivars]
     struct Delegate;
 
     unsafe impl NSObjectProtocol for Delegate {}
@@ -31,11 +38,16 @@ define_class!(
         /// Reads the state each time the menu opens: it can also change in System Settings.
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, _menu: &NSMenu) {
-            self.ivars().setState(mark(login_status()));
+            self.ivars().login.setState(mark(login_status()));
+            self.ivars().copy.setHidden(!has_unsent());
         }
     }
 
     impl Delegate {
+        #[unsafe(method(copyUnsent:))]
+        fn copy_unsent(&self, _sender: &NSMenuItem) {
+            copy_unsent();
+        }
         #[unsafe(method(toggleLogin:))]
         fn toggle_login(&self, _sender: &NSMenuItem) {
             toggle_login();
@@ -46,13 +58,21 @@ define_class!(
 impl Menu {
     pub fn new(mtm: MainThreadMarker) -> Menu {
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
+        let copy = menu_item(mtm, "Copy last dictation", sel!(copyUnsent:), "");
         let login = menu_item(mtm, "Start at login", sel!(toggleLogin:), "");
         let quit = menu_item(mtm, "Quit Earshot", sel!(terminate:), "q");
-        let delegate = Delegate::alloc(mtm).set_ivars(login.clone());
+        let delegate = Delegate::alloc(mtm).set_ivars(Ivars {
+            copy: copy.clone(),
+            login: login.clone(),
+        });
         let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
-        unsafe { login.setTarget(Some(&delegate)) };
+        unsafe {
+            copy.setTarget(Some(&delegate));
+            login.setTarget(Some(&delegate));
+        }
         let menu = NSMenu::new(mtm);
         menu.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        menu.addItem(&copy);
         menu.addItem(&login);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&quit);
