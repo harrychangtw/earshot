@@ -27,6 +27,8 @@ const LANDING_PAUSE: Duration = Duration::from_millis(650);
 const STATUS_TEXT: usize = 44;
 /// How long scanned project and Raycast indexes are kept before a fresh scan.
 const INDEX_TTL: Duration = Duration::from_secs(300);
+/// How long `open` may take to hand back control.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A transcribed command to route and carry out.
 pub struct Request {
@@ -35,6 +37,14 @@ pub struct Request {
     /// The app in front when the keys were released, for a fallback paste.
     pub target: Option<i32>,
     pub released: Instant,
+}
+
+/// One piece of work for the command worker.
+pub enum Job {
+    /// The command key went down: start scanning the indexes in the background.
+    Warm,
+    /// Route a command transcript and carry out what it asks for.
+    Route(Request),
 }
 
 /// One thing a command asks Earshot to do.
@@ -107,12 +117,23 @@ impl Catalog {
     }
 }
 
+fn start_scan(config: &Commands, fresh_tx: &Sender<Catalog>) -> bool {
+    let tx = fresh_tx.clone();
+    let config = config.clone();
+    std::thread::Builder::new()
+        .name("earshot-index-refresh".into())
+        .spawn(move || {
+            let _ = tx.send(Catalog::scan(&config));
+        })
+        .is_ok()
+}
+
 /// Starts the command worker. It reads its settings and key for each command.
 /// `latest` holds the number of the newest recording the session started; a command stops
-/// before doing anything once a newer recording has taken the keyboard. The indexes are scanned
-/// on the first command and refreshed in the background once they are old, so no command waits
-/// for the scan.
-pub fn spawn(config: Commands, events: Sender<Event>, latest: Arc<AtomicU64>) -> Sender<Request> {
+/// before doing anything once a newer recording has taken the keyboard. The indexes are warmed
+/// in the background when the command key goes down and refreshed once they are old, so a
+/// command does not wait for the scan.
+pub fn spawn(config: Commands, events: Sender<Event>, latest: Arc<AtomicU64>) -> Sender<Job> {
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("earshot-commands".into())
@@ -121,22 +142,41 @@ pub fn spawn(config: Commands, events: Sender<Event>, latest: Arc<AtomicU64>) ->
             let (fresh_tx, fresh_rx) = channel();
             let mut catalog: Option<Catalog> = None;
             let mut refreshing = false;
-            for request in rx {
+            for job in rx {
                 while let Ok(fresh) = fresh_rx.try_recv() {
                     catalog = Some(fresh);
                     refreshing = false;
                 }
-                let current = catalog.get_or_insert_with(|| Catalog::scan(&config));
-                handle(&config, &launcher, current, &events, &latest, request);
-                if catalog.as_ref().is_some_and(Catalog::stale) && !refreshing {
-                    let tx = fresh_tx.clone();
-                    let config = config.clone();
-                    refreshing = std::thread::Builder::new()
-                        .name("earshot-index-refresh".into())
-                        .spawn(move || {
-                            let _ = tx.send(Catalog::scan(&config));
-                        })
-                        .is_ok();
+                match job {
+                    Job::Warm => {
+                        if !refreshing && catalog.as_ref().is_none_or(Catalog::stale) {
+                            refreshing = start_scan(&config, &fresh_tx);
+                        }
+                    }
+                    Job::Route(request) => {
+                        if catalog.is_none() {
+                            if refreshing
+                                && let Ok(fresh) = fresh_rx.recv_timeout(Duration::from_secs(2))
+                            {
+                                catalog = Some(fresh);
+                            }
+                            refreshing = false;
+                            if catalog.is_none() {
+                                catalog = Some(Catalog::scan(&config));
+                            }
+                        }
+                        if latest.load(Ordering::SeqCst) != request.id {
+                            log_superseded(&request.released);
+                            continue;
+                        }
+                        {
+                            let current = catalog.as_ref().expect("the catalog was scanned");
+                            handle(&config, &launcher, current, &events, &latest, request);
+                        }
+                        if catalog.as_ref().is_some_and(Catalog::stale) && !refreshing {
+                            refreshing = start_scan(&config, &fresh_tx);
+                        }
+                    }
                 }
             }
         })
@@ -255,8 +295,13 @@ fn log_superseded(released: &Instant) {
 /// The bearer token, read for each command and never logged.
 fn read_key(config: &Commands) -> Option<String> {
     let text = std::fs::read_to_string(config.key_path()).ok()?;
-    let key = text.trim();
-    (!key.is_empty()).then(|| key.to_owned())
+    key_from_text(&text)
+}
+
+/// The first non-empty line of a key file, refusing control characters.
+fn key_from_text(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    (!line.chars().any(char::is_control)).then(|| line.to_owned())
 }
 
 fn log_routed(routed: &Routed, took: Duration) {
@@ -583,9 +628,12 @@ impl System {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        match command.status() {
-            Ok(status) if status.success() => Ok(()),
-            _ => Err(format!("could not start Claude in {name}")),
+        match command.spawn() {
+            Ok(child) => match wait_quiet(child, LAUNCH_TIMEOUT) {
+                Ok(true) => Ok(()),
+                _ => Err(format!("could not start Claude in {name}")),
+            },
+            Err(_) => Err(format!("could not start Claude in {name}")),
         }
     }
 }
@@ -656,9 +704,27 @@ fn run_quiet(mut command: Process) -> Result<(), ()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    match command.status() {
-        Ok(status) if status.success() => Ok(()),
+    let child = command.spawn().map_err(|_| ())?;
+    match wait_quiet(child, LAUNCH_TIMEOUT) {
+        Ok(true) => Ok(()),
         _ => Err(()),
+    }
+}
+
+/// Waits for a launched program, killing it if it does not finish within `timeout`.
+fn wait_quiet(mut child: std::process::Child, timeout: Duration) -> Result<bool, ()> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return Err(()),
+        }
     }
 }
 
@@ -1299,5 +1365,42 @@ mod tests {
         );
         assert!(launch.ran.borrow().is_empty());
         assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn a_key_file_takes_the_first_line_and_refuses_control_characters() {
+        assert_eq!(
+            key_from_text("\n  sk-abc  \nsk-other\n"),
+            Some("sk-abc".into())
+        );
+        assert_eq!(key_from_text("sk-abc\nsk-other"), Some("sk-abc".into()));
+        assert_eq!(key_from_text("sk-abc\r\n"), Some("sk-abc".into()));
+        assert_eq!(key_from_text("sk-\u{7}abc\nsk-good"), None);
+        assert_eq!(key_from_text("   \n"), None);
+    }
+
+    #[test]
+    fn a_launch_that_hangs_is_killed() {
+        let mut command = Process::new("/bin/sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn().unwrap();
+        let started = Instant::now();
+        assert_eq!(wait_quiet(child, Duration::from_millis(50)), Err(()));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_launch_that_finishes_is_ok() {
+        let mut command = Process::new("/usr/bin/true");
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn().unwrap();
+        assert_eq!(wait_quiet(child, LAUNCH_TIMEOUT), Ok(true));
     }
 }

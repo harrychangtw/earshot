@@ -50,11 +50,17 @@ fn input_of(ty: u32, key: u16, repeat: bool, flags: u64) -> Option<Input> {
             Input::TalkUp
         }),
         kCGEventFlagsChanged if key == LEFT_SHIFT || key == RIGHT_SHIFT => {
-            // Either Shift keeps Shift held; only when both are up is it released.
-            let held = NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK;
-            Some(Input::Shift {
-                down: flags & held != 0,
-            })
+            let others = kCGEventFlagMaskControl | kCGEventFlagMaskCommand | NX_DEVICELALTKEYMASK;
+            if flags & others != 0 {
+                // Shift is part of another shortcut, which interrupts the hold.
+                Some(Input::Down { key, repeat: false })
+            } else {
+                // Either Shift keeps Shift held; only when both are up is it released.
+                let held = NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK;
+                Some(Input::Shift {
+                    down: flags & held != 0,
+                })
+            }
         }
         // Another modifier, pressed or released: either way the hold is a shortcut now.
         kCGEventFlagsChanged => Some(Input::Down { key, repeat: false }),
@@ -241,6 +247,21 @@ mod tests {
             Some(Input::Shift { down: true })
         );
         assert_eq!(input(RIGHT_SHIFT, 0), Some(Input::Shift { down: false }));
+    }
+
+    #[test]
+    fn shift_with_another_modifier_interrupts_instead_of_upgrading() {
+        for key in [LEFT_SHIFT, RIGHT_SHIFT] {
+            assert_eq!(
+                input_of(
+                    kCGEventFlagsChanged,
+                    key,
+                    false,
+                    NX_DEVICERSHIFTKEYMASK | RIGHT | kCGEventFlagMaskCommand
+                ),
+                Some(Input::Down { key, repeat: false })
+            );
+        }
     }
 
     #[test]

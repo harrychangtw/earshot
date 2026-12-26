@@ -124,6 +124,8 @@ pub trait Stage {
     fn transcribe(&mut self, id: u64, samples: Vec<f32>, released: Instant, task: Task);
     /// Asks the router what the command transcript means and carries it out.
     fn classify(&mut self, id: u64, text: String, target: Option<i32>, released: Instant);
+    /// The command key went down: let the stage warm whatever routing needs.
+    fn command_started(&mut self) {}
     fn show(&mut self, status: Status);
 }
 
@@ -209,6 +211,7 @@ impl<S: Stage> Session<S> {
             Event::Key(Command::Upgrade, _) if self.recording && !self.command => {
                 self.command = true;
                 self.stage.show(Status::CommandListening);
+                self.stage.command_started();
             }
             Event::Key(Command::Finish, at) if self.recording => self.finish(at, false),
             Event::Key(Command::Interrupt, at) if self.recording => self.finish(at, true),
@@ -258,19 +261,23 @@ impl<S: Stage> Session<S> {
     }
 
     fn start(&mut self, command: bool) {
-        self.id += 1;
-        self.run = None;
-        self.plain_notice = None;
-        match self.stage.open(self.id) {
+        let id = self.id + 1;
+        match self.stage.open(id) {
             Ok(()) => {
+                self.id = id;
                 self.recording = true;
                 self.capped = false;
                 self.command = command;
+                self.run = None;
+                self.plain_notice = None;
                 self.stage.show(if command {
                     Status::CommandListening
                 } else {
                     Status::Listening
                 });
+                if command {
+                    self.stage.command_started();
+                }
             }
             Err(problem) => self.report(&problem),
         }
@@ -397,6 +404,7 @@ mod tests {
         copies: Vec<bool>,
         tasks: Vec<Task>,
         classified: Vec<String>,
+        warmed: usize,
         shown: Vec<Status>,
     }
 
@@ -422,6 +430,9 @@ mod tests {
         }
         fn classify(&mut self, _: u64, text: String, _: Option<i32>, _: Instant) {
             self.classified.push(text);
+        }
+        fn command_started(&mut self) {
+            self.warmed += 1;
         }
         fn show(&mut self, status: Status) {
             self.shown.push(status);
@@ -640,6 +651,31 @@ mod tests {
     }
 
     #[test]
+    fn a_microphone_that_does_not_open_leaves_a_running_command_showing() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.stage.refuse = Some(Problem::MicrophoneDenied);
+        s.on(key(Command::Start));
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&message(Problem::MicrophoneDenied))
+        );
+        s.on(command_text(1, "open slack"));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Pasted(Some("Roost key missing, pasted".into()))),
+        });
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Message {
+                text: "Roost key missing, pasted".into(),
+                beep: false,
+            })
+        );
+    }
+
+    #[test]
     fn a_microphone_that_does_not_open_is_reported() {
         let mut s = session(0.1, SAMPLE_RATE);
         s.stage.refuse = Some(Problem::MicrophoneDenied);
@@ -794,6 +830,7 @@ mod tests {
         let mut s = session(0.1, SAMPLE_RATE);
         s.on(key(Command::StartVoice));
         assert_eq!(s.stage.shown, [Status::CommandListening]);
+        assert_eq!(s.stage.warmed, 1);
         s.on(key(Command::Finish));
         assert_eq!(s.stage.tasks, [Task::Command]);
         assert!(s.stage.classified.is_empty());
@@ -829,6 +866,7 @@ mod tests {
         assert_eq!(s.stage.shown, [Status::Listening]);
         s.on(key(Command::Upgrade));
         assert_eq!(s.stage.shown, [Status::Listening, Status::CommandListening]);
+        assert_eq!(s.stage.warmed, 1);
         s.on(key(Command::Finish));
         assert_eq!(s.stage.tasks, [Task::Command]);
     }

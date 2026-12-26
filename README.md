@@ -92,7 +92,8 @@ key; press them in either order): the transcript goes to DeepSeek V4.1 Flash on 
 back as tool calls that Earshot runs.
 
 - Plain right Option dictation is unchanged and stays entirely on this Mac. Only command-mode
-  speech is sent: the transcript and the folder index go to the OpenAI-style endpoint
+  speech is sent: the transcript and the folder and Raycast script indexes go to the
+  OpenAI-style endpoint
   `https://roost-api.cerulean.works/v1`, with the key read at `~/.config/roost/key` for each command
   and never logged.
 - **Start a Claude Roost session:** "start Claude Roost in earshot to fix the parser" opens a new
@@ -118,7 +119,8 @@ back as tool calls that Earshot runs.
   `AGENTS.md` or `README.md`; the docs supply one-line descriptions, and a root that is itself a
   project is indexed too. Spoken aliases go in `[commands.folders]`. The same roots are scanned up
   to three levels deep for Raycast script commands; set `raycast_roots` to narrow or change that.
-  Both indexes are scanned on the first command and refreshed in the background after five minutes.
+  Both indexes are scanned in the background when the command key goes down and refreshed once
+  they are five minutes old.
 - The pill shows the chain in plain words: `Command` while listening, then `Transcribing…`,
   `Thinking…`, one line per action such as `Starting Claude in earshot…`, and the usual landing.
 - **Esc** cancels; a third key or click while you talk interrupts and copies the transcript to the

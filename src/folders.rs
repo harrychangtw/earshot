@@ -37,7 +37,9 @@ impl Index {
         for root in roots {
             let name = root.file_name().and_then(|name| name.to_str());
             let skipped = name.is_some_and(|name| name.starts_with('.') || name.ends_with("-wt"));
-            if !skipped && root.is_dir() && is_project(root) {
+            let root_dir = std::fs::symlink_metadata(root)
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+            if !skipped && root_dir && is_project(root) {
                 folders.push(Folder {
                     name: name.unwrap_or_default().to_owned(),
                     description: describe(root),
@@ -170,7 +172,13 @@ fn collect(dir: &Path, depth: usize, out: &mut Vec<Folder>) {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if name.starts_with('.') || name.ends_with("-wt") || !path.is_dir() {
+        if name.starts_with('.') || name.ends_with("-wt") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
         if is_project(&path) {
@@ -381,6 +389,27 @@ mod tests {
         assert_eq!(
             index.resolve("nested").unwrap().description,
             "A child project."
+        );
+    }
+
+    #[test]
+    fn symlinked_folders_are_not_indexed() {
+        let temp = fixture();
+        let outside = Temp::new();
+        write(
+            &outside.0.join("linked-project/README.md"),
+            "# Linked\n\nOutside project.\n",
+        );
+        std::os::unix::fs::symlink(
+            outside.0.join("linked-project"),
+            temp.0.join("linked-project"),
+        )
+        .unwrap();
+        let index = Index::scan(std::slice::from_ref(&temp.0), &BTreeMap::new());
+        assert!(
+            !index.folders.iter().any(|f| f.name == "linked-project"),
+            "{:?}",
+            index.folders
         );
     }
 

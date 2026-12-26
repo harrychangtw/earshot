@@ -6,8 +6,6 @@ use crate::folders::ResolveError;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// Most of a script file read to find its Raycast metadata.
-const HEADER: usize = 4096;
 /// Files larger than this are programs, not scripts.
 const MAX_SCRIPT: u64 = 512 * 1024;
 /// How deep below a root scripts are looked for.
@@ -171,17 +169,9 @@ fn is_script(path: &Path) -> bool {
 
 fn read_script(path: &Path) -> Option<Script> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut bytes = vec![0u8; HEADER];
-    let mut read = 0;
-    while read < bytes.len() {
-        let n = file.read(&mut bytes[read..]).ok()?;
-        if n == 0 {
-            break;
-        }
-        read += n;
-    }
-    bytes.truncate(read);
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SCRIPT).read_to_end(&mut bytes).ok()?;
     if bytes.contains(&0) {
         return None;
     }
@@ -394,6 +384,22 @@ mod tests {
                 .iter()
                 .any(|script| script.path.ends_with("linked.sh"))
         );
+    }
+
+    #[test]
+    fn a_long_header_still_finds_its_metadata() {
+        let temp = fixture();
+        let mut text = String::from("#!/bin/bash\n# @raycast.schemaVersion 1\n");
+        for i in 0..200 {
+            text.push_str(&format!(
+                "# filler line {i} to push the title past four kilobytes\n"
+            ));
+        }
+        text.push_str("# @raycast.title Long Header\n# @raycast.description Found past 4 KiB.\n");
+        write(&temp.0.join("scripts/raycast/long-header.sh"), &text, true);
+        let index = Index::scan(std::slice::from_ref(&temp.0));
+        let script = index.resolve("Long Header").unwrap();
+        assert_eq!(script.description, "Found past 4 KiB.");
     }
 
     #[test]

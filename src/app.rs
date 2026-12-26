@@ -91,7 +91,7 @@ fn warn(text: String) {
 struct Mac {
     recording: Option<Recording>,
     jobs: Sender<Job>,
-    commands: Sender<command::Request>,
+    commands: Sender<command::Job>,
     events: Sender<Event>,
     /// Number of the newest recording started; commands stop once it moves on.
     latest: Arc<AtomicU64>,
@@ -136,12 +136,16 @@ impl Stage for Mac {
     }
 
     fn classify(&mut self, id: u64, text: String, target: Option<i32>, released: Instant) {
-        let _ = self.commands.send(command::Request {
+        let _ = self.commands.send(command::Job::Route(command::Request {
             id,
             text,
             target,
             released,
-        });
+        }));
+    }
+
+    fn command_started(&mut self) {
+        let _ = self.commands.send(command::Job::Warm);
     }
 
     fn show(&mut self, status: Status) {
