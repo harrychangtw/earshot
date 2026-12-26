@@ -56,6 +56,14 @@ impl Waveform {
         waveform
     }
 
+    /// Moves the bars so the row is centred on `middle`, starting at `left`.
+    pub fn place(&self, left: f64, middle: f64) {
+        for (i, bar) in self.bars.iter().enumerate() {
+            let x = left + i as f64 * PITCH + BAR_WIDTH / 2.0;
+            bar.setPosition(NSPoint::new(x, middle));
+        }
+    }
+
     /// Back to a row of dots, at once.
     pub fn clear(&mut self) {
         self.heights = vec![0.0; BARS].into();
