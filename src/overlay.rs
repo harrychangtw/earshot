@@ -24,6 +24,10 @@ const HEIGHT: f64 = 40.0;
 const PADDING: f64 = 22.0;
 /// Distance from the bottom of the usable screen.
 const BOTTOM: f64 = 48.0;
+/// Width of the line around the capsule.
+const OUTLINE: f64 = 1.0;
+/// The outline colour, #181818.
+const OUTLINE_RED_GREEN_BLUE: f64 = 24.0 / 255.0;
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
 /// Seconds between waveform steps. The timer runs only while the microphone is open.
 const TICK: f64 = 0.05;
@@ -87,6 +91,7 @@ impl Overlay {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         round(&tint, &NSColor::colorWithWhite_alpha(0.0, 0.62));
+        outline(&tint);
         glass.addSubview(&tint);
         let waveform = Waveform::new(HEIGHT / 2.0);
         if let Some(layer) = tint.layer() {
@@ -197,6 +202,16 @@ fn round(view: &NSView, color: &NSColor) {
         layer.setCornerRadius(HEIGHT / 2.0);
         layer.setMasksToBounds(true);
         layer.setBackgroundColor(Some(&color.CGColor()));
+    }
+}
+
+/// Draws the capsule's outline just inside its edge.
+fn outline(view: &NSView) {
+    if let Some(layer) = view.layer() {
+        let rgb = OUTLINE_RED_GREEN_BLUE;
+        let color = NSColor::colorWithSRGBRed_green_blue_alpha(rgb, rgb, rgb, 1.0);
+        layer.setBorderWidth(OUTLINE);
+        layer.setBorderColor(Some(&color.CGColor()));
     }
 }
 

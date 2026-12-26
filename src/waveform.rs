@@ -13,7 +13,7 @@ pub(crate) const BAR_WIDTH: f64 = 2.0;
 pub(crate) const PITCH: f64 = 4.0;
 pub(crate) const MAX_HEIGHT: f64 = 24.0;
 /// Bars at each end that fade out to nothing.
-const FADE: usize = 4;
+const FADE: usize = 6;
 /// Room between the outermost bar and the end of the capsule. A full bar sits just inside the
 /// capsule's round end, which clips it.
 pub const WAVE_PADDING: f64 = 4.0;
