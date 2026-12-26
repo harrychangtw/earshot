@@ -21,7 +21,7 @@ objc2-service-management = { version = "0.3", default-features = false, features
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 toml = "0.9"
-whisper-rs = { version = "=0.16.0", features = ["metal"] }
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["metal", "mtmd"] }
 
 [profile.release]
 lto = true
