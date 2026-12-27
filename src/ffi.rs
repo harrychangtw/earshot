@@ -24,7 +24,6 @@ pub const kCGEventSourceStatePrivate: i32 = -1;
 pub const kCGEventSourceStateCombinedSessionState: i32 = 0;
 pub const kCGEventSourceStateHIDSystemState: i32 = 1;
 
-pub const kCGEventFlagMaskShift: u64 = 0x0002_0000;
 pub const kCGEventFlagMaskControl: u64 = 0x0004_0000;
 
 pub const kCGEventFlagMaskCommand: u64 = 0x0010_0000;

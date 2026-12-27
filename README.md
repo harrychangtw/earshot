@@ -2,15 +2,15 @@
 
 Local system-wide dictation for macOS. Hold right Option, talk, let go: the text appears at the
 cursor of whatever app has the keyboard. Plain dictation never leaves this Mac, and Enter is never
-pressed. A second gesture sends a spoken command to DeepSeek on Roost (see Voice commands).
+pressed. Hold right Shift to send a spoken command to DeepSeek on Roost (see Voice commands).
 
 - **Hold right Option** to talk, up to 60 seconds. **Esc** cancels and discards the recording.
 - Pressing another key or clicking while you talk stops the recording and copies what you said to
   the clipboard without typing it.
-- Right Option with another key or a click already held still works as a modifier and records
-  nothing.
-- **Hold right Option + Shift** to give a voice command instead of dictating; see
-  [Voice commands](#voice-commands).
+- Right Option with another modifier or a click already held still works as a modifier and records
+  nothing; right Shift is the command key below.
+- **Hold right Shift** to give a voice command instead of dictating (right Option + right Shift also
+  works in either order); see [Voice commands](#voice-commands).
 - The microphone is open only while the key is held. Sound stays in memory and is dropped after
   transcription; no file is written and nothing said is logged.
 - The text goes in through the clipboard and Cmd+V, and your clipboard comes back 1.5 seconds
@@ -87,9 +87,10 @@ stays in memory and the voice-command settings.
 
 ## Voice commands
 
-This local build adds a second gesture. Hold **right Option + Shift**, talk, let go (release either
-key; press them in either order): the transcript goes to DeepSeek V4.1 Flash on Roost and comes
-back as tool calls that Earshot runs.
+This local build adds a second gesture. Hold **right Shift**, talk, let go: the transcript goes to
+DeepSeek V4.1 Flash on Roost and comes back as tool calls that Earshot runs. Right Option + right
+Shift also works in either order, and releasing either key ends the command. Right Shift is passed
+to the app normally, so a quick Shift + letter still types its capital.
 
 - Plain right Option dictation is unchanged and stays entirely on this Mac. Only command-mode
   speech is sent: the transcript and the folder and Raycast script indexes go to the

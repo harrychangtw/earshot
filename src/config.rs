@@ -14,7 +14,7 @@ pub struct Config {
     pub replacements: BTreeMap<String, String>,
     /// Free the model after this many idle minutes; 0 keeps it. The next press loads it again.
     pub unload_after_minutes: u64,
-    /// Settings for voice commands (Right Option + Shift).
+    /// Settings for voice commands (hold right Shift).
     pub commands: Commands,
 }
 

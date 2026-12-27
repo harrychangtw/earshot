@@ -37,10 +37,13 @@ fn input_of(ty: u32, key: u16, repeat: bool, flags: u64) -> Option<Input> {
         kCGEventKeyDown => Some(Input::Down { key, repeat }),
         kCGEventKeyUp => Some(Input::Up { key }),
         kCGEventFlagsChanged if key == RIGHT_OPTION => Some(if flags & NX_DEVICERALTKEYMASK != 0 {
-            let others = kCGEventFlagMaskControl | kCGEventFlagMaskCommand | NX_DEVICELALTKEYMASK;
+            let others = kCGEventFlagMaskControl
+                | kCGEventFlagMaskCommand
+                | NX_DEVICELALTKEYMASK
+                | NX_DEVICELSHIFTKEYMASK;
             let chord = if flags & others != 0 {
                 Chord::Other
-            } else if flags & kCGEventFlagMaskShift != 0 {
+            } else if flags & NX_DEVICERSHIFTKEYMASK != 0 {
                 Chord::Shift
             } else {
                 Chord::None
@@ -49,16 +52,15 @@ fn input_of(ty: u32, key: u16, repeat: bool, flags: u64) -> Option<Input> {
         } else {
             Input::TalkUp
         }),
-        kCGEventFlagsChanged if key == LEFT_SHIFT || key == RIGHT_SHIFT => {
+        kCGEventFlagsChanged if key == LEFT_SHIFT => Some(Input::Down { key, repeat: false }),
+        kCGEventFlagsChanged if key == RIGHT_SHIFT => {
             let others = kCGEventFlagMaskControl | kCGEventFlagMaskCommand | NX_DEVICELALTKEYMASK;
             if flags & others != 0 {
-                // Shift is part of another shortcut, which interrupts the hold.
+                // Right Shift is part of another shortcut, which interrupts the hold.
                 Some(Input::Down { key, repeat: false })
             } else {
-                // Either Shift keeps Shift held; only when both are up is it released.
-                let held = NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK;
                 Some(Input::Shift {
-                    down: flags & held != 0,
+                    down: flags & NX_DEVICERSHIFTKEYMASK != 0,
                 })
             }
         }
@@ -109,8 +111,7 @@ extern "C" fn on_event(_: *mut c_void, ty: u32, event: CGEventRef, _: *mut c_voi
         // The release may have been missed while the tap was off.
         let flags = unsafe { CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) };
         let ro_held = flags & NX_DEVICERALTKEYMASK != 0;
-        let shifts = NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK;
-        let shift_held = flags & shifts != 0;
+        let shift_held = flags & NX_DEVICERSHIFTKEYMASK != 0;
         send(
             HOTKEY.with_borrow_mut(|h| h.resync(ro_held, shift_held)),
             at,
@@ -205,7 +206,7 @@ mod tests {
                 kCGEventFlagsChanged,
                 RIGHT_OPTION,
                 false,
-                RIGHT | kCGEventFlagMaskShift
+                RIGHT | NX_DEVICERSHIFTKEYMASK
             ),
             Some(Input::TalkDown {
                 chord: Chord::Shift
@@ -219,7 +220,8 @@ mod tests {
             kCGEventFlagMaskControl,
             kCGEventFlagMaskCommand,
             NX_DEVICELALTKEYMASK,
-            kCGEventFlagMaskShift | kCGEventFlagMaskControl,
+            NX_DEVICELSHIFTKEYMASK,
+            NX_DEVICERSHIFTKEYMASK | kCGEventFlagMaskControl,
         ] {
             assert_eq!(
                 input_of(kCGEventFlagsChanged, RIGHT_OPTION, false, RIGHT | other),
@@ -231,22 +233,21 @@ mod tests {
     }
 
     #[test]
-    fn shift_keys_report_whether_either_is_held() {
+    fn right_shift_alone_is_the_command_key() {
         let input = |key, flags| input_of(kCGEventFlagsChanged, key, false, flags);
         assert_eq!(
-            input(LEFT_SHIFT, NX_DEVICELSHIFTKEYMASK | kCGEventFlagMaskShift),
-            Some(Input::Shift { down: true })
-        );
-        assert_eq!(
-            input(RIGHT_SHIFT, NX_DEVICERSHIFTKEYMASK | kCGEventFlagMaskShift),
-            Some(Input::Shift { down: true })
-        );
-        // Left Shift up while right Shift stays down: Shift is still held.
-        assert_eq!(
-            input(LEFT_SHIFT, NX_DEVICERSHIFTKEYMASK | kCGEventFlagMaskShift),
+            input(RIGHT_SHIFT, NX_DEVICERSHIFTKEYMASK),
             Some(Input::Shift { down: true })
         );
         assert_eq!(input(RIGHT_SHIFT, 0), Some(Input::Shift { down: false }));
+        // Left Shift is an ordinary modifier key.
+        assert_eq!(
+            input(LEFT_SHIFT, NX_DEVICELSHIFTKEYMASK),
+            Some(Input::Down {
+                key: LEFT_SHIFT,
+                repeat: false
+            })
+        );
     }
 
     #[test]

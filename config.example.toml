@@ -11,7 +11,7 @@ unload_after_minutes = 30
 [replacements]
 "ghosty" = "Ghostty"
 
-# Voice commands (hold right Option + Shift). All keys below are optional and show the defaults.
+# Voice commands (hold right Shift). All keys below are optional and show the defaults.
 [commands]
 # OpenAI-style base URL of the router model.
 endpoint = "https://roost-api.cerulean.works/v1"

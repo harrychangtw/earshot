@@ -1,5 +1,6 @@
-//! What the keys mean: hold right Option to talk, hold right Option + Shift for a command, Esc
-//! to cancel, another key or a click to interrupt. Pure state, no macOS calls.
+//! What the keys mean: hold right Option to talk, hold right Shift for a command (right Option +
+//! right Shift also works in either order), Esc to cancel, another key or a click to interrupt.
+//! Pure state, no macOS calls.
 
 /// Virtual key code of the right Option key.
 pub const RIGHT_OPTION: u16 = 61;
@@ -17,7 +18,7 @@ pub enum Input {
         chord: Chord,
     },
     TalkUp,
-    /// A Shift key went down or up.
+    /// Right Shift, the command key, went down or up.
     Shift {
         down: bool,
     },
@@ -36,7 +37,7 @@ pub enum Input {
 pub enum Chord {
     /// Right Option alone: ordinary dictation.
     None,
-    /// Right Option with only Shift: a voice command.
+    /// Right Option with only right Shift: a voice command.
     Shift,
     /// Right Option with Control, Command or left Option: a shortcut, never a recording.
     Other,
@@ -46,9 +47,10 @@ pub enum Chord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Start,
-    /// Right Option went down while Shift was already held: a command recording starts.
+    /// Right Shift went down, or right Option went down while it was held: a command recording
+    /// starts.
     StartVoice,
-    /// Shift went down during plain dictation: the recording is now a command.
+    /// Right Shift went down during plain dictation: the recording is now a command.
     Upgrade,
     Finish,
     /// Another key or a click while talking: stop, but keep what was said.
@@ -71,16 +73,16 @@ enum Kind {
     Command,
 }
 
-/// Follows the talk keys, Shift and Esc.
+/// Follows the talk keys, right Shift and Esc.
 #[derive(Debug, Default)]
 pub struct Hotkey {
     /// Right Option is down.
     ro: bool,
-    /// Either Shift key is down.
+    /// Right Shift, the command key, is down.
     shift: bool,
     /// The app has not seen this right Option press, so its release is hidden too.
     ro_hidden: bool,
-    /// The app has not seen this Shift press, so its release is hidden too.
+    /// The app has not seen this right Shift press, so its release is hidden too.
     shift_hidden: bool,
     /// The recording in progress, if any.
     recording: Option<Kind>,
@@ -105,7 +107,7 @@ impl Hotkey {
                 self.recording = Some(Kind::Command);
                 command = Some(Command::Upgrade);
             }
-            Some(Kind::Command) if !ro_held || !shift_held => {
+            Some(Kind::Command) if !shift_held => {
                 self.recording = None;
                 command = Some(Command::Finish);
             }
@@ -156,6 +158,17 @@ impl Hotkey {
             Input::TalkDown {
                 chord: Chord::Shift,
             } => {
+                if self.recording == Some(Kind::Command) {
+                    // Right Shift already started the command; right Option joins the hold.
+                    if !self.ro {
+                        self.ro = true;
+                        self.ro_hidden = true;
+                    }
+                    return Verdict {
+                        command: None,
+                        swallow: true,
+                    };
+                }
                 if self.ro {
                     return Verdict {
                         command: None,
@@ -195,8 +208,8 @@ impl Hotkey {
                 }
                 self.shift = true;
                 if self.recording == Some(Kind::Plain) && self.ro {
-                    // Right Option was held first: Shift makes the hold a command. The app never
-                    // saw Shift go down, so its release stays hidden too.
+                    // Right Option was held first: right Shift makes the hold a command. The app
+                    // never saw Shift go down, so its release stays hidden too.
                     self.recording = Some(Kind::Command);
                     self.shift_hidden = true;
                     return Verdict {
@@ -204,8 +217,17 @@ impl Hotkey {
                         swallow: true,
                     };
                 }
-                // Shift went down before right Option: the app sees it, and the chord starts the
-                // recording. Any other case is an ordinary Shift press.
+                if self.recording.is_none() && !self.modifier {
+                    // Right Shift alone is the command key. The app sees Shift normally, so a
+                    // quick Shift + letter still types its capital.
+                    self.shift_hidden = false;
+                    self.modifier = false;
+                    self.recording = Some(Kind::Command);
+                    return Verdict {
+                        command: Some(Command::StartVoice),
+                        swallow: false,
+                    };
+                }
                 Verdict::default()
             }
             Input::Shift { down: false } => {
@@ -227,8 +249,8 @@ impl Hotkey {
                 Verdict { command, swallow }
             }
             Input::Down { key, repeat } => {
-                if !repeat && (key == LEFT_SHIFT || key == RIGHT_SHIFT) {
-                    // This Shift event belongs to another shortcut, not a plain Shift hold.
+                if !repeat && key == RIGHT_SHIFT {
+                    // This right Shift event belongs to another shortcut, not a command hold.
                     self.shift = false;
                     self.shift_hidden = false;
                 }
@@ -406,9 +428,21 @@ mod tests {
 
     #[test]
     fn shift_with_another_modifier_is_still_a_chord() {
+        let cmd: u16 = 55;
         assert_eq!(
-            run(&[shift(true), CHORD_OTHER, shift(false), Input::TalkUp]),
-            [(None, false), (None, false), (None, false), (None, false),]
+            run(&[down(cmd), down(RIGHT_SHIFT), down(cmd), Input::TalkUp]),
+            [(None, false), (None, false), (None, false), (None, false)]
+        );
+    }
+
+    #[test]
+    fn right_shift_alone_starts_and_finishes_a_command() {
+        assert_eq!(
+            run(&[shift(true), shift(false)]),
+            [
+                (Some(Command::StartVoice), false),
+                (Some(Command::Finish), false)
+            ]
         );
     }
 
@@ -434,13 +468,13 @@ mod tests {
     }
 
     #[test]
-    fn shift_first_starts_a_command_when_right_option_goes_down() {
+    fn right_shift_starts_a_command_and_right_option_joins_it() {
         // Releasing Shift finishes; right Option's hidden release is swallowed.
         assert_eq!(
             run(&[shift(true), CHORD_SHIFT, shift(false), Input::TalkUp]),
             [
-                (None, false),
-                (Some(Command::StartVoice), true),
+                (Some(Command::StartVoice), false),
+                (None, true),
                 (Some(Command::Finish), false),
                 (None, true),
             ]
@@ -449,8 +483,8 @@ mod tests {
         assert_eq!(
             run(&[shift(true), CHORD_SHIFT, Input::TalkUp, shift(false)]),
             [
-                (None, false),
-                (Some(Command::StartVoice), true),
+                (Some(Command::StartVoice), false),
+                (None, true),
                 (Some(Command::Finish), true),
                 (None, false),
             ]
@@ -461,8 +495,8 @@ mod tests {
     fn a_shift_used_in_another_shortcut_does_not_stay_held() {
         let cmd: u16 = 55;
         let mut hotkey = Hotkey::default();
-        assert_eq!(hotkey.feed(shift(true)).command, None);
         assert_eq!(hotkey.feed(down(cmd)).command, None);
+        assert_eq!(hotkey.feed(down(RIGHT_SHIFT)).command, None);
         assert_eq!(hotkey.feed(down(LEFT_SHIFT)).command, None);
         assert_eq!(hotkey.feed(DOWN).command, Some(Command::Start));
         assert_eq!(hotkey.feed(shift(true)).command, Some(Command::Upgrade));
@@ -521,8 +555,8 @@ mod tests {
                 shift(false)
             ]),
             [
-                (None, false),
-                (Some(Command::StartVoice), true),
+                (Some(Command::StartVoice), false),
+                (None, true),
                 (Some(Command::Interrupt), false),
                 (None, false),
                 (None, false),
@@ -552,7 +586,7 @@ mod tests {
                 (None, true),
             ]
         );
-        // Shift went down first, so the app saw it and must see its release too.
+        // Right Shift went down first, so the app saw it and must see its release too.
         assert_eq!(
             run(&[
                 shift(true),
@@ -563,8 +597,8 @@ mod tests {
                 shift(false),
             ]),
             [
-                (None, false),
-                (Some(Command::StartVoice), true),
+                (Some(Command::StartVoice), false),
+                (None, true),
                 (Some(Command::Cancel), true),
                 (None, true),
                 (None, true),
@@ -594,15 +628,15 @@ mod tests {
     }
 
     #[test]
-    fn resync_ends_a_command_when_either_key_is_missing() {
+    fn resync_ends_a_command_when_right_shift_is_missing() {
         let mut hotkey = Hotkey::default();
         hotkey.feed(shift(true));
-        hotkey.feed(CHORD_SHIFT);
-        assert_eq!(hotkey.resync(true, true), None);
-        assert_eq!(hotkey.resync(true, false), Some(Command::Finish));
+        assert_eq!(hotkey.resync(false, true), None);
+        assert_eq!(hotkey.resync(false, false), Some(Command::Finish));
         let mut hotkey = Hotkey::default();
         hotkey.feed(DOWN);
         hotkey.feed(shift(true));
-        assert_eq!(hotkey.resync(false, true), Some(Command::Finish));
+        assert_eq!(hotkey.resync(true, true), None);
+        assert_eq!(hotkey.resync(true, false), Some(Command::Finish));
     }
 }
