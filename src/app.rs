@@ -70,6 +70,14 @@ fn tick() {
     });
 }
 
+fn motion() {
+    SCREEN.with_borrow_mut(|s| {
+        if let Some(s) = s {
+            s.overlay.motion_tick();
+        }
+    });
+}
+
 fn warn(text: String) {
     eprintln!("earshot: {text}");
     show(Status::Message { text, beep: true });
@@ -134,7 +142,14 @@ pub fn run() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     SCREEN.set(Some(Screen {
         menu: Menu::new(mtm),
-        overlay: Overlay::new(Hooks { expire, tick }, mtm),
+        overlay: Overlay::new(
+            Hooks {
+                expire,
+                tick,
+                motion,
+            },
+            mtm,
+        ),
     }));
     restore_at_quit();
     let trust = watch_accessibility();

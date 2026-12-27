@@ -59,7 +59,7 @@ pub enum Status {
     Idle,
     Listening,
     Writing,
-    /// A transcript was typed: the pill folds into a check and leaves by itself.
+    /// A transcript was typed: the pill gathers into a dot and leaves by itself.
     Done,
     /// A short message that goes away by itself; `beep` when something needs attention.
     Message {

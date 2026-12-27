@@ -1,12 +1,13 @@
 //! The moving bars that show the microphone's level: newest on the right, dots when quiet.
+//! The bars shrink and fade toward the capsule's ends, so the row reads as curving away.
 
 use crate::audio::rms_to_height;
 use objc2::rc::Retained;
 use objc2_app_kit::NSColor;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-use objc2_quartz_core::{
-    CALayer, CAMediaTimingFunction, CATransaction, kCAMediaTimingFunctionEaseIn,
-};
+use objc2_core_foundation::CGPoint;
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_quartz_core::{CALayer, CATransaction};
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 pub(crate) const BARS: usize = 40;
@@ -14,8 +15,10 @@ pub(crate) const BAR_WIDTH: f64 = 2.0;
 /// From one bar to the next.
 pub(crate) const PITCH: f64 = 4.0;
 pub(crate) const MAX_HEIGHT: f64 = 24.0;
-/// Bars at each end that fade out to nothing.
-const FADE: usize = 6;
+/// Bars at each end that shrink and fade out toward the edge.
+pub(crate) const FADE: usize = 6;
+/// The height factor of the outermost bar: the row curves away at the ends.
+pub(crate) const EDGE_SCALE: f64 = 0.35;
 /// Room between the outermost bar and the end of the capsule. A full bar sits just inside the
 /// capsule's round end, which clips it.
 pub const WAVE_PADDING: f64 = 4.0;
@@ -23,9 +26,6 @@ pub const WAVE_PADDING: f64 = 4.0;
 const EASE: f64 = 0.12;
 /// The capsule, around the bars and their padding.
 pub const CAPSULE_WIDTH: f64 = WIDTH + 2.0 * WAVE_PADDING;
-/// Layer animations a finished dictation leaves on a bar.
-const MOVED: &str = "position";
-const FADED: &str = "opacity";
 
 /// The row of bars, without its padding.
 pub const WIDTH: f64 = (BARS - 1) as f64 * PITCH + BAR_WIDTH;
@@ -40,6 +40,28 @@ pub fn collapse_x() -> f64 {
     CAPSULE_WIDTH / 2.0
 }
 
+/// Bar `bar`'s distance from the nearer edge of a capsule `width` wide, the bars centred in it.
+/// Negative when the capsule is too narrow to cover the bar.
+pub fn edge_distance(bar: usize, width: f64) -> f64 {
+    let x = width / 2.0 + (rest_x(bar) - CAPSULE_WIDTH / 2.0);
+    x.min(width - x)
+}
+
+/// How opaque bar `bar` is in a capsule `width` wide: bars at each end fade over
+/// [`FADE`] bars, and bars the capsule no longer covers are gone.
+pub fn visible_opacity(bar: usize, width: f64) -> f64 {
+    let band = FADE as f64 * PITCH;
+    ((edge_distance(bar, width) - rest_x(0)) / band).clamp(0.0, 1.0)
+}
+
+/// The factor on bar `bar`'s height at the capsule's `width`: full height from [`FADE`] bars
+/// in, tapering smoothly to [`EDGE_SCALE`] at the outermost bar.
+pub fn edge_taper(bar: usize, width: f64) -> f64 {
+    let u = visible_opacity(bar, width);
+    let smooth = u * u * (3.0 - 2.0 * u);
+    EDGE_SCALE + (1.0 - EDGE_SCALE) * smooth
+}
+
 pub struct Waveform {
     pub layer: Retained<CALayer>,
     bars: Vec<Retained<CALayer>>,
@@ -47,6 +69,8 @@ pub struct Waveform {
     middle: f64,
     /// Heights from 0 to 1, oldest first.
     heights: VecDeque<f64>,
+    /// The width of the capsule the bars are drawn in.
+    span: Cell<f64>,
 }
 
 impl Waveform {
@@ -58,12 +82,20 @@ impl Waveform {
         layer.setShadowOffset(NSSize::ZERO);
         layer.setShadowRadius(3.0);
         layer.setShadowOpacity(0.45);
+        // The layer holds the full capsule's coordinates; it is moved to stay centred in a
+        // narrower capsule.
+        layer.setAnchorPoint(CGPoint::new(0.5, 0.5));
+        layer.setBounds(NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(CAPSULE_WIDTH, 2.0 * middle),
+        ));
+        layer.setPosition(NSPoint::new(CAPSULE_WIDTH / 2.0, middle));
         let bars = (0..BARS)
             .map(|i| {
                 let bar = CALayer::new();
                 bar.setBackgroundColor(Some(&white));
                 bar.setCornerRadius(BAR_WIDTH / 2.0);
-                bar.setOpacity(opacity(i));
+                bar.setOpacity(visible_opacity(i, CAPSULE_WIDTH) as f32);
                 bar.setPosition(NSPoint::new(rest_x(i), middle));
                 layer.addSublayer(&bar);
                 bar
@@ -74,6 +106,7 @@ impl Waveform {
             bars,
             middle,
             heights: VecDeque::new(),
+            span: Cell::new(CAPSULE_WIDTH),
         };
         waveform.clear();
         waveform
@@ -81,29 +114,61 @@ impl Waveform {
 
     /// Back to a row of dots at their places, at once, wherever a collapse left them.
     pub fn clear(&mut self) {
+        self.span.set(CAPSULE_WIDTH);
         CATransaction::begin();
         CATransaction::setDisableActions(true);
+        self.layer
+            .setPosition(NSPoint::new(CAPSULE_WIDTH / 2.0, self.middle));
         for (i, bar) in self.bars.iter().enumerate() {
-            bar.removeAnimationForKey(&NSString::from_str(MOVED));
-            bar.removeAnimationForKey(&NSString::from_str(FADED));
+            bar.removeAllAnimations();
             bar.setPosition(NSPoint::new(rest_x(i), self.middle));
-            bar.setOpacity(opacity(i));
+            bar.setOpacity(visible_opacity(i, CAPSULE_WIDTH) as f32);
         }
         CATransaction::commit();
         self.heights = vec![0.0; BARS].into();
         self.draw(0.0);
     }
 
-    /// Moves every bar to the capsule's centre and fades it out over `seconds`, easing in.
-    pub fn collapse(&self, seconds: f64) {
+    /// Draws the bars in a capsule `width` wide, at `reveal` times their opacity, their heights
+    /// tapering toward the capsule's ends. `live` eases height changes as listening does.
+    pub fn frame(&self, width: f64, reveal: f64, live: bool) {
+        self.span.set(width);
         CATransaction::begin();
-        CATransaction::setAnimationDuration(seconds);
-        // SAFETY: AppKit's own constant.
-        let ease_in =
-            unsafe { CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseIn) };
-        CATransaction::setAnimationTimingFunction(Some(&ease_in));
+        CATransaction::setDisableActions(true);
+        self.layer
+            .setPosition(NSPoint::new(width / 2.0, self.middle));
+        for (i, bar) in self.bars.iter().enumerate() {
+            bar.setPosition(NSPoint::new(rest_x(i), self.middle));
+            bar.setOpacity((visible_opacity(i, width) * reveal) as f32);
+        }
+        CATransaction::commit();
+        self.draw(if live { EASE } else { 0.0 });
+    }
+
+    /// Falls the bars toward the capsule's centre by `to_centre` (0 to 1), at `alpha` times
+    /// their opacity, in a capsule `width` wide, so they slide together into the line. The
+    /// heights stay as they were, tapering to the capsule's ends.
+    pub fn collapse(&self, width: f64, to_centre: f64, alpha: f64) {
+        self.span.set(width);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.layer
+            .setPosition(NSPoint::new(width / 2.0, self.middle));
+        let f = to_centre.clamp(0.0, 1.0);
+        for (i, bar) in self.bars.iter().enumerate() {
+            let x = rest_x(i) + (collapse_x() - rest_x(i)) * f;
+            bar.setPosition(NSPoint::new(x, self.middle));
+            bar.setOpacity((visible_opacity(i, width) * alpha) as f32);
+        }
+        CATransaction::commit();
+        self.draw(0.0);
+    }
+
+    /// Makes every bar invisible at once, wherever they are, leaving their places and heights.
+    pub fn hide(&self) {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
         for bar in &self.bars {
-            bar.setPosition(NSPoint::new(collapse_x(), self.middle));
             bar.setOpacity(0.0);
         }
         CATransaction::commit();
@@ -117,21 +182,17 @@ impl Waveform {
     }
 
     fn draw(&self, seconds: f64) {
+        let width = self.span.get();
         CATransaction::begin();
         CATransaction::setAnimationDuration(seconds);
         CATransaction::setDisableActions(seconds == 0.0);
-        for (bar, height) in self.bars.iter().zip(&self.heights) {
-            let height = BAR_WIDTH + height * (MAX_HEIGHT - BAR_WIDTH);
+        for (i, (bar, height)) in self.bars.iter().zip(&self.heights).enumerate() {
+            let taper = edge_taper(i, width);
+            let height = BAR_WIDTH + taper * height * (MAX_HEIGHT - BAR_WIDTH);
             bar.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(BAR_WIDTH, height)));
         }
         CATransaction::commit();
     }
-}
-
-/// Full in the middle, fading out to nothing over the bars at each end.
-fn opacity(bar: usize) -> f32 {
-    let from_end = bar.min(BARS - 1 - bar);
-    (from_end as f32 / FADE as f32).min(1.0)
 }
 
 #[cfg(test)]
@@ -140,11 +201,16 @@ mod tests {
 
     #[test]
     fn the_ends_fade_alike() {
-        assert_eq!(opacity(0), opacity(BARS - 1));
-        assert_eq!(opacity(0), 0.0);
-        assert!(opacity(0) < opacity(FADE - 1) && opacity(FADE - 1) < opacity(FADE));
-        assert_eq!(opacity(FADE), 1.0);
-        assert_eq!(opacity(BARS / 2), 1.0);
+        assert_eq!(
+            visible_opacity(0, CAPSULE_WIDTH),
+            visible_opacity(BARS - 1, CAPSULE_WIDTH)
+        );
+        assert_eq!(visible_opacity(0, CAPSULE_WIDTH), 0.0);
+        let low = visible_opacity(FADE - 1, CAPSULE_WIDTH);
+        assert!(visible_opacity(0, CAPSULE_WIDTH) < low);
+        assert!(low < visible_opacity(FADE, CAPSULE_WIDTH));
+        assert_eq!(visible_opacity(FADE, CAPSULE_WIDTH), 1.0);
+        assert_eq!(visible_opacity(BARS / 2, CAPSULE_WIDTH), 1.0);
         // The last bar ends inside the capsule, and one more bar would not.
         let last = BARS - 1;
         let right_edge = |x: usize| rest_x(x) + BAR_WIDTH / 2.0 - WAVE_PADDING;
@@ -153,14 +219,59 @@ mod tests {
     }
 
     #[test]
+    fn the_ends_taper_like_a_row_curving_away() {
+        // Full height from the sixth bar in, smaller toward each end, the same on both sides.
+        for bar in FADE..BARS - FADE {
+            assert_eq!(edge_taper(bar, CAPSULE_WIDTH), 1.0);
+        }
+        assert!((edge_taper(0, CAPSULE_WIDTH) - EDGE_SCALE).abs() < 1e-9);
+        assert_eq!(
+            edge_taper(0, CAPSULE_WIDTH),
+            edge_taper(BARS - 1, CAPSULE_WIDTH)
+        );
+        assert!(edge_taper(0, CAPSULE_WIDTH) < edge_taper(2, CAPSULE_WIDTH));
+        assert!(edge_taper(2, CAPSULE_WIDTH) < edge_taper(4, CAPSULE_WIDTH));
+        assert!(edge_taper(4, CAPSULE_WIDTH) < edge_taper(FADE, CAPSULE_WIDTH));
+        assert!(edge_taper(FADE, CAPSULE_WIDTH) <= 1.0);
+    }
+
+    #[test]
+    fn a_narrower_capsule_tapers_and_fades_the_bars_around_its_own_ends() {
+        // At the processing width the outer bars are gone and the bars near the edge shrink.
+        let width = 96.0;
+        assert_eq!(visible_opacity(0, width), 0.0);
+        assert_eq!(visible_opacity(BARS - 1, width), 0.0);
+        assert_eq!(visible_opacity(BARS / 2, width), 1.0);
+        let near = (0..BARS)
+            .filter(|&bar| {
+                let o = visible_opacity(bar, width);
+                o > 0.0 && o < 1.0
+            })
+            .collect::<Vec<_>>();
+        assert!(!near.is_empty());
+        for &bar in &near {
+            let t = edge_taper(bar, width);
+            assert!((EDGE_SCALE..1.001).contains(&t));
+        }
+        // Both ends look the same.
+        for bar in 0..BARS / 2 {
+            assert_eq!(
+                visible_opacity(bar, width),
+                visible_opacity(BARS - 1 - bar, width)
+            );
+            assert_eq!(edge_taper(bar, width), edge_taper(BARS - 1 - bar, width));
+        }
+    }
+
+    #[test]
     fn the_bars_collapse_into_the_capsules_centre_and_return_to_their_places() {
         assert_eq!(collapse_x(), CAPSULE_WIDTH / 2.0);
         // What `new` gives each bar, and `clear` gives it back: its place and its fade.
-        let rest = |bar: usize| (rest_x(bar), opacity(bar));
+        let rest = |bar: usize| (rest_x(bar), visible_opacity(bar, CAPSULE_WIDTH));
         for bar in [0, BARS / 2, BARS - 1] {
             let (x, fade) = rest(bar);
             assert_eq!(x, WAVE_PADDING + bar as f64 * PITCH + BAR_WIDTH / 2.0);
-            assert_eq!(fade, opacity(bar));
+            assert_eq!(fade, visible_opacity(bar, CAPSULE_WIDTH));
             assert_ne!((x, fade), (collapse_x(), 0.0));
         }
         assert_ne!(rest(0), rest(BARS - 1));
