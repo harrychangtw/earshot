@@ -103,7 +103,7 @@ except voice commands run entirely on this Mac.
 
 Once loaded the model transcribes a few seconds of speech in about 140 ms and takes about 2.3 GB of
 memory. Loading it takes about a second: Earshot starts when you press the talk key and frees it
-after the idle time set by `unload_after_minutes` (30 minutes by default).
+after the idle time set by `unload_after_minutes` (5 minutes by default).
 
 ## CLI
 

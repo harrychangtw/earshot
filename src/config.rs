@@ -45,7 +45,7 @@ impl Default for Config {
         Config {
             vocabulary: Vec::new(),
             replacements: BTreeMap::new(),
-            unload_after_minutes: 30,
+            unload_after_minutes: 5,
             commands: Commands::default(),
         }
     }
@@ -152,7 +152,7 @@ mod tests {
         let config = Config::parse("").unwrap();
         assert_eq!(config, Config::default());
         assert_eq!(config.prompt(), None);
-        assert_eq!(config.unload_after(), Some(Duration::from_secs(1800)));
+        assert_eq!(config.unload_after(), Some(Duration::from_secs(300)));
         assert_eq!(
             config.commands.endpoint,
             "https://roost-api.cerulean.works/v1"

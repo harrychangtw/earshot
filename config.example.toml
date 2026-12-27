@@ -5,7 +5,7 @@ vocabulary = ["tmux", "Ghostty", "worktree", "cargo clippy"]
 
 # Free the model after this many idle minutes. The next press loads it again while you talk.
 # 0 keeps it in memory.
-unload_after_minutes = 30
+unload_after_minutes = 5
 
 # What is still heard wrong, and what to type instead. Whole words, any case.
 [replacements]
