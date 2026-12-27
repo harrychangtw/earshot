@@ -9,7 +9,7 @@ use crate::feed::Activity;
 use crate::ffi::{AXIsProcessTrustedWithOptions, CFTypeRef, kAXTrustedCheckOptionPrompt};
 use crate::insert::{front_app, restore_now};
 use crate::menu::Menu;
-use crate::overlay::{Hooks, Overlay};
+use crate::overlay::{Fold, Hooks, Overlay};
 use crate::reports::{self, Reports};
 use crate::session::{Event, Problem, Session, Stage, Status, Task, Voice};
 use crate::tap::CardKeys;
@@ -97,17 +97,24 @@ fn look_at_reply() {
     });
 }
 
-/// A downward scroll over the pill: folds an expanded card, dismisses a question, or closes the
-/// director's rows. Does nothing when the screen is borrowed by whatever produced the event.
+/// A vertical scroll over the pill: folds an expanded reply card or the director's rows, or opens
+/// a folded reply card again. Does nothing when the screen is borrowed by whatever produced the
+/// event.
 fn scroll_over_pill(x: f64, y: f64, dx: f64, dy: f64) {
     let _ = SCREEN.try_with(|screen| {
         let Ok(mut screen) = screen.try_borrow_mut() else {
             return;
         };
-        if let Some(s) = screen.as_mut()
-            && s.overlay.scrolled((x, y), dx, dy)
-        {
-            let _ = s.events.send(Event::Collapse);
+        if let Some(s) = screen.as_mut() {
+            match s.overlay.scrolled((x, y), dx, dy) {
+                Some(Fold::Collapse) => {
+                    let _ = s.events.send(Event::Collapse);
+                }
+                Some(Fold::Expand) => {
+                    let _ = s.events.send(Event::Expand);
+                }
+                None => {}
+            }
         }
     });
 }

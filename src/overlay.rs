@@ -5,7 +5,8 @@
 //! the work on the first, the voice below it. A command that takes a while opens rows of what the
 //! director does there instead (see [`crate::feed`]). A status or a question or a reply morphs it from whatever size it has. It never
 //! takes focus, and takes the pointer only for a reply too long to show at once, which scrolls.
-//! A downward scroll over an expanded card or the director's rows folds it back.
+//! A downward scroll over an expanded card or the director's rows folds it back, and an upward
+//! scroll over the compact pill opens it again. A question card is never changed by a scroll.
 //! Main thread only.
 
 use crate::audio;
@@ -60,9 +61,18 @@ pub struct Hooks {
     pub motion: fn(),
     /// A command has worked for a while: call `open_feed`.
     pub feed: fn(),
-    /// A downward scroll over the pill at pointer `(.0, .1)`, by `(.2, .3)` points: fold what is
-    /// expanded, asking the session to collapse the reply or dismiss the question.
+    /// A vertical scroll over the pill at pointer `(.0, .1)`, by `(.2, .3)` points: fold what is
+    /// expanded, or open a folded reply card again.
     pub scroll: fn(f64, f64, f64, f64),
+}
+
+/// What the session is asked to do for a scroll over the pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fold {
+    /// Fold an expanded reply card into its compact line.
+    Collapse,
+    /// Open a folded reply card back to its full size.
+    Expand,
 }
 
 /// What the pill is doing right now, and since when.
@@ -155,8 +165,9 @@ pub struct Overlay {
     /// Scroll-wheel monitors while expanded content is on show: a local one for events delivered
     /// to the pill, and a global one for scrolls that pass through to the app behind.
     scroll_monitors: Vec<Retained<AnyObject>>,
-    /// The session has been asked to fold what is on show and has not shown the result yet.
-    collapse_pending: bool,
+    /// The session has been asked to fold or open the reply card and has not shown the result
+    /// yet.
+    fold_pending: Option<Fold>,
     /// The director's rows were folded by a downward scroll, until the next command.
     feed_folded: bool,
 }
@@ -201,7 +212,7 @@ impl Overlay {
             dash: None,
             tokens: None,
             scroll_monitors: Vec::new(),
-            collapse_pending: false,
+            fold_pending: None,
             feed_folded: false,
         }
     }
@@ -276,7 +287,7 @@ impl Overlay {
 
     /// Shows `status`. A message leaves by itself.
     pub fn show(&mut self, status: &Status) {
-        self.collapse_pending = false;
+        self.fold_pending = None;
         self.change(status);
         self.time_reply(status);
         let scrolls = self.staying() && self.content.as_ref().is_some_and(|c| c.scrolls);
@@ -294,38 +305,76 @@ impl Overlay {
                 .is_some_and(|c| c.collapsible() && !c.listening())
     }
 
-    /// Takes in a scroll by `(dx, dy)` with the pointer at `at` on the screen. Returns whether the
-    /// session should fold the reply card or dismiss the question on show. A long reply that can
-    /// still scroll keeps the scroll for itself until it reaches its top; the director's rows fold
-    /// right here.
-    pub fn scrolled(&mut self, at: (f64, f64), dx: f64, dy: f64) -> bool {
-        if self.collapse_pending || !scrolls_down(dx, dy) || !self.collapsible() {
-            return false;
+    /// Whether the pill holds a folded reply card that an upward scroll opens again, and the user
+    /// is not speaking an answer or the next command.
+    fn expandable(&self) -> bool {
+        self.staying()
+            && self
+                .content
+                .as_ref()
+                .is_some_and(|c| c.collapsed() && !c.listening())
+    }
+
+    /// Whether the director's rows were folded by a scroll and can come back with another.
+    fn rows_folded(&self) -> bool {
+        self.staying()
+            && self.feed_folded
+            && self.feeds
+            && self.feed.due()
+            && self.content.as_ref().is_some_and(Content::working)
+    }
+
+    /// Takes in a scroll by `(dx, dy)` with the pointer at `at` on the screen. Returns what the
+    /// session should do with the reply card. A long reply that can still scroll keeps a downward
+    /// scroll for itself until it reaches its top; the director's rows fold and open right here.
+    /// A question card is never folded or dismissed.
+    pub fn scrolled(&mut self, at: (f64, f64), dx: f64, dy: f64) -> Option<Fold> {
+        if self.fold_pending.is_some() || !holds(self.panel.frame(), at) {
+            return None;
         }
-        if !holds(self.panel.frame(), at) {
-            return false;
+        if scrolls_down(dx, dy) {
+            if !self.collapsible() {
+                return None;
+            }
+            let content = self.content.as_ref()?;
+            if content.scrolls && !content.at_top() {
+                return None;
+            }
+            if content.feeding() {
+                self.feed_folded = true;
+                if self.fit_feed() {
+                    self.follow_content();
+                }
+                self.sync_scroll_monitor();
+                return None;
+            }
+            self.fold_pending = Some(Fold::Collapse);
+            self.sync_scroll_monitor();
+            return Some(Fold::Collapse);
         }
-        let Some(content) = &self.content else {
-            return false;
-        };
-        if content.scrolls && !content.at_top() {
-            return false;
+        if !scrolls_up(dx, dy) {
+            return None;
         }
-        if content.feeding() {
-            self.feed_folded = true;
+        if self.rows_folded() {
+            self.feed_folded = false;
             if self.fit_feed() {
                 self.follow_content();
             }
             self.sync_scroll_monitor();
-            return false;
+            return None;
         }
-        self.collapse_pending = true;
-        true
+        if !self.expandable() {
+            return None;
+        }
+        self.fold_pending = Some(Fold::Expand);
+        self.sync_scroll_monitor();
+        Some(Fold::Expand)
     }
 
-    /// Keeps the scroll monitors running only while expanded content is on show.
+    /// Keeps the scroll monitors running only while something can be folded or opened.
     fn sync_scroll_monitor(&mut self) {
-        let want = self.collapsible() && !self.collapse_pending;
+        let want = self.fold_pending.is_none()
+            && (self.collapsible() || self.expandable() || self.rows_folded());
         if want && self.scroll_monitors.is_empty() {
             self.start_scroll_monitors();
         } else if !want && !self.scroll_monitors.is_empty() {
@@ -344,7 +393,7 @@ impl Overlay {
                 return;
             }
             let (dx, dy) = (event.scrollingDeltaX(), event.scrollingDeltaY());
-            if scrolls_down(dx, dy) {
+            if scrolls_down(dx, dy) || scrolls_up(dx, dy) {
                 let at = event.locationInWindow();
                 DispatchQueue::main().exec_async(move || scroll(at.x, at.y, dx, dy));
             }
@@ -359,7 +408,7 @@ impl Overlay {
             let event = unsafe { raw.as_ref() };
             if event.momentumPhase() == NSEventPhase::None {
                 let (dx, dy) = (event.scrollingDeltaX(), event.scrollingDeltaY());
-                if scrolls_down(dx, dy) {
+                if scrolls_down(dx, dy) || scrolls_up(dx, dy) {
                     let at = NSEvent::mouseLocation();
                     scroll(at.x, at.y, dx, dy);
                 }
@@ -1247,6 +1296,11 @@ fn scrolls_down(dx: f64, dy: f64) -> bool {
     dy >= SCROLL_STEP && dy > dx.abs()
 }
 
+/// Whether scroll deltas `(dx, dy)` are an upward vertical scroll, the reverse of [`scrolls_down`].
+fn scrolls_up(dx: f64, dy: f64) -> bool {
+    -dy >= SCROLL_STEP && -dy > dx.abs()
+}
+
 /// Whether the screen point `at` is on `frame`, its edges included.
 fn holds(frame: NSRect, at: (f64, f64)) -> bool {
     let (x, y) = at;
@@ -1299,6 +1353,24 @@ mod tests {
         assert!(!scrolls_down(4.0, 2.0));
         assert!(!scrolls_down(0.0, 0.0));
         assert!(!scrolls_down(0.0, SCROLL_STEP / 2.0));
+    }
+
+    #[test]
+    fn only_an_upward_vertical_scroll_unfolds_the_pill() {
+        // Upward vertical scrolls, the reverse of the folding gesture.
+        assert!(scrolls_up(0.0, -1.0));
+        assert!(scrolls_up(0.0, -SCROLL_STEP));
+        assert!(scrolls_up(-0.4, -3.0));
+        // Downward, horizontal, sideways-dominant, still or tiny scrolls do nothing.
+        assert!(!scrolls_up(0.0, 1.0));
+        assert!(!scrolls_up(0.0, 0.0));
+        assert!(!scrolls_up(4.0, 0.0));
+        assert!(!scrolls_up(-4.0, 0.0));
+        assert!(!scrolls_up(4.0, -2.0));
+        assert!(!scrolls_up(0.0, -SCROLL_STEP / 2.0));
+        for (dx, dy) in [(0.0, 2.0), (0.0, -2.0), (3.0, 0.0)] {
+            assert!(!(scrolls_down(dx, dy) && scrolls_up(dx, dy)));
+        }
     }
 
     #[test]

@@ -463,12 +463,15 @@ impl Content {
         visible.origin.y + visible.size.height >= whole - 0.5
     }
 
-    /// Whether this is expanded content that a downward scroll folds back: a question card, a full
-    /// reply card, or the director's rows.
+    /// Whether this is expanded content that a downward scroll folds back: a full reply card, or
+    /// the director's rows. A question card is never folded or dismissed by a gesture.
     pub fn collapsible(&self) -> bool {
-        self.asked().is_some()
-            || self.feeding()
-            || self.reply.as_ref().is_some_and(|(view, _)| !view.collapsed)
+        self.feeding() || self.reply.as_ref().is_some_and(|(view, _)| !view.collapsed)
+    }
+
+    /// Whether this is a reply folded into its compact line, which an upward scroll opens again.
+    pub fn collapsed(&self) -> bool {
+        self.reply.as_ref().is_some_and(|(view, _)| view.collapsed)
     }
 
     /// The reply folded into one line of the capsule, its opening words cut short.

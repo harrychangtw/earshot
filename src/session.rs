@@ -89,9 +89,11 @@ pub enum Event {
     },
     /// The user has left the reply card alone for long enough: close it.
     ReplyExpired,
-    /// The user scrolled down on the capsule: fold the reply card back to its compact line, or
-    /// dismiss the question on top of it.
+    /// The user scrolled down on the capsule: fold the reply card back to its compact line. A
+    /// question is never dismissed this way.
     Collapse,
+    /// The user scrolled up on the capsule: open a folded reply card back to its full size.
+    Expand,
 }
 
 /// How a command finished.
@@ -431,6 +433,7 @@ impl<S: Stage> Session<S> {
             Event::Report(text) => self.stage.report(text),
             Event::ReplyExpired => self.close_reply(),
             Event::Collapse => self.collapse(),
+            Event::Expand => self.expand(),
             Event::AnswerText { id, result } => {
                 if id == self.id
                     && self
@@ -484,15 +487,12 @@ impl<S: Stage> Session<S> {
         self.pump_ask();
     }
 
-    /// Folds the reply card into its compact line, or dismisses the question on top of it, when the
-    /// user scrolls down on the capsule. Nothing changes while the user is recording, when the card
-    /// is already compact, or when there is nothing expanded.
+    /// Folds the reply card into its compact line when the user scrolls down on the capsule.
+    /// Nothing changes while the user is recording, while a question is up, when the card is
+    /// already compact, or when there is nothing expanded. A question is closed only by an answer
+    /// or a deliberate dismiss, never by a scroll.
     fn collapse(&mut self) {
-        if self.recording {
-            return;
-        }
-        if self.question.is_some() {
-            self.resolve_ask(Answer::Cancelled);
+        if self.recording || self.question.is_some() {
             return;
         }
         let Some(reply) = self.reply.as_mut() else {
@@ -502,6 +502,24 @@ impl<S: Stage> Session<S> {
             return;
         }
         reply.collapsed = true;
+        let status = Status::Reply(reply.clone());
+        self.stage.show(status);
+    }
+
+    /// Opens a folded reply card back to its full size when the user scrolls up on the capsule.
+    /// Nothing changes while the user is recording, while a question is up, or when the card is
+    /// already expanded.
+    fn expand(&mut self) {
+        if self.recording || self.question.is_some() {
+            return;
+        }
+        let Some(reply) = self.reply.as_mut() else {
+            return;
+        };
+        if !reply.collapsed {
+            return;
+        }
+        reply.collapsed = false;
         let status = Status::Reply(reply.clone());
         self.stage.show(status);
     }
@@ -2419,18 +2437,53 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_down_dismisses_the_question_on_top() {
+    fn scrolling_never_dismisses_a_question() {
         let mut s = session(0.1, SAMPLE_RATE);
-        s.on(Event::Ask(ask(7, "Which?", &["A", "B"], None)));
-        s.on(Event::Collapse);
-        assert_eq!(s.stage.answers, [(7, Answer::Cancelled)]);
-        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
-        // Over a reply, the question goes and the reply returns as it was.
+        let q = ask(7, "Which?", &["A", "B"], None);
+        s.on(Event::Ask(q.clone()));
+        let shown = s.stage.shown.len();
+        for event in [Event::Collapse, Event::Expand] {
+            s.on(event);
+            assert!(s.stage.answers.is_empty());
+            assert_eq!(s.stage.shown.len(), shown);
+            assert_eq!(s.stage.shown.last(), Some(&on_screen(q.clone())));
+        }
+        // A question on top of a reply stays up and leaves the reply expanded as it was.
         let mut s = replied();
         s.on(Event::Ask(ask(8, "Which?", &["A", "B"], None)));
         s.on(Event::Collapse);
-        assert_eq!(s.stage.answers.last(), Some(&(8, Answer::Cancelled)));
+        s.on(Event::Expand);
+        assert!(s.stage.answers.is_empty());
+        assert!(matches!(s.stage.shown.last(), Some(Status::Question(_))));
+        s.on(key(Command::Answer(AnswerKey::Digit(1))));
         assert_eq!(s.stage.shown.last(), Some(&reply(false)));
+    }
+
+    #[test]
+    fn scrolling_up_opens_a_folded_reply_again() {
+        let mut s = replied();
+        s.on(Event::Collapse);
+        assert_eq!(s.stage.shown.last(), Some(&reply_collapsed(false)));
+        s.on(Event::Expand);
+        assert_eq!(s.stage.shown.last(), Some(&reply(false)));
+        // Opening an expanded card changes nothing.
+        let shown = s.stage.shown.len();
+        s.on(Event::Expand);
+        assert_eq!(s.stage.shown.len(), shown);
+        // It waits while the user is recording, then opens once they stop.
+        s.on(Event::Collapse);
+        s.on(key(Command::StartVoice));
+        assert_eq!(s.stage.shown.last(), Some(&reply_collapsed(true)));
+        s.on(Event::Expand);
+        assert_eq!(s.stage.shown.last(), Some(&reply_collapsed(true)));
+        s.on(key(Command::Cancel));
+        assert_eq!(s.stage.shown.last(), Some(&reply_collapsed(false)));
+        s.on(Event::Expand);
+        assert_eq!(s.stage.shown.last(), Some(&reply(false)));
+        // Nothing on show, or no folded reply, changes nothing.
+        let mut empty = session(0.1, SAMPLE_RATE);
+        empty.on(Event::Expand);
+        assert!(empty.stage.shown.is_empty());
     }
 
     #[test]
@@ -2446,11 +2499,13 @@ mod tests {
         let mut empty = session(0.1, SAMPLE_RATE);
         empty.on(Event::Collapse);
         assert!(empty.stage.shown.is_empty());
-        // A question while its spoken answer is recording stays up.
+        // A question stays up even while its spoken answer is recording.
         let mut s = session(0.1, SAMPLE_RATE);
         s.on(Event::Ask(ask(9, "Which?", &["A"], None)));
         s.on(key(Command::StartVoice));
         s.on(Event::Collapse);
+        s.on(Event::Expand);
         assert!(s.stage.answers.is_empty());
+        assert!(matches!(s.stage.shown.last(), Some(Status::Question(_))));
     }
 }
