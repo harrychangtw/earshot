@@ -78,6 +78,8 @@ fn warn(text: String) {
 /// The real microphone, model and screen.
 struct Mac {
     recording: Option<Recording>,
+    /// The app in front when the hold began: every part of the dictation goes there.
+    target: Option<i32>,
     jobs: Sender<Job>,
     events: Sender<Event>,
 }
@@ -93,12 +95,17 @@ impl Stage for Mac {
         }
         // Loads while the user talks, if it was freed.
         let _ = self.jobs.send(Job::Warm);
+        self.target = front_app();
         let events = self.events.clone();
         let recording = Recording::start(move || {
-            let _ = events.send(Event::Full(id));
+            let _ = events.send(Event::Chunk(id));
         });
         self.recording = Some(recording.map_err(Problem::Failed)?);
         Ok(())
+    }
+
+    fn chunk(&mut self) -> Vec<f32> {
+        self.recording.as_ref().map(|r| r.take()).unwrap_or_default()
     }
 
     fn close(&mut self) -> Vec<f32> {
@@ -109,7 +116,7 @@ impl Stage for Mac {
         let _ = self.jobs.send(Job::Write {
             samples,
             released,
-            target: if copy { None } else { front_app() },
+            target: if copy { None } else { self.target },
             copy,
         });
     }
@@ -251,6 +258,7 @@ fn dictate(config: Config, trust: Receiver<()>) {
     eprintln!("earshot: ready");
     let mut session = Session::new(Mac {
         recording: None,
+        target: None,
         jobs,
         events,
     });

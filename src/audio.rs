@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const SAMPLE_RATE: usize = 16_000;
-/// The longest recording, in samples.
-pub const MAX_SAMPLES: usize = 60 * SAMPLE_RATE;
+/// Samples in one chunk of a long recording: a minute.
+pub const CHUNK_SAMPLES: usize = 60 * SAMPLE_RATE;
 
 /// 20 ms per buffer, so a release loses at most that much.
 const BUFFER_SAMPLES: usize = SAMPLE_RATE / 50;
@@ -57,16 +57,17 @@ pub fn has_speech(samples: &[f32]) -> bool {
         == VOICE_FRAMES
 }
 
-/// Adds `new` to `samples` up to the cap. True when this call reached it.
+/// Adds `new` to `samples`. True when this call fills the first chunk, so the session can take
+/// it and keep recording. It fires once per chunk: `samples` may keep growing until it is taken.
 fn append(samples: &mut Vec<f32>, new: &[f32]) -> bool {
-    let room = MAX_SAMPLES - samples.len();
-    samples.extend_from_slice(&new[..new.len().min(room)]);
-    room > 0 && samples.len() == MAX_SAMPLES
+    let before = samples.len();
+    samples.extend_from_slice(new);
+    before < CHUNK_SAMPLES && samples.len() >= CHUNK_SAMPLES
 }
 
 struct Shared {
     samples: Mutex<Vec<f32>>,
-    on_full: Box<dyn Fn() + Send + Sync>,
+    on_chunk: Box<dyn Fn() + Send + Sync>,
 }
 
 /// A running recording. Dropping it closes the microphone and discards the sound.
@@ -93,12 +94,12 @@ extern "C" fn on_buffer(
         )
     };
     LEVEL.store(rms(new).to_bits(), Ordering::Relaxed);
-    let full = append(
+    let reached = append(
         &mut shared.samples.lock().unwrap_or_else(|e| e.into_inner()),
         new,
     );
-    if full {
-        (shared.on_full)();
+    if reached {
+        (shared.on_chunk)();
     }
     unsafe { AudioQueueEnqueueBuffer(queue, buffer, 0, null()) };
 }
@@ -111,8 +112,9 @@ fn check(call: &str, status: i32) -> Result<(), String> {
 }
 
 impl Recording {
-    /// Opens the default input. `on_full` runs once, on an audio thread, at the cap.
-    pub fn start(on_full: impl Fn() + Send + Sync + 'static) -> Result<Recording, String> {
+    /// Opens the default input. `on_chunk` runs on an audio thread each time a minute of sound
+    /// has arrived, until the session takes it.
+    pub fn start(on_chunk: impl Fn() + Send + Sync + 'static) -> Result<Recording, String> {
         LEVEL.store(0, Ordering::Relaxed);
         let format = AudioStreamBasicDescription {
             sample_rate: SAMPLE_RATE as f64,
@@ -129,7 +131,7 @@ impl Recording {
             queue: null_mut(),
             shared: Box::new(Shared {
                 samples: Mutex::new(Vec::with_capacity(10 * SAMPLE_RATE)),
-                on_full: Box::new(on_full),
+                on_chunk: Box::new(on_chunk),
             }),
         };
         let info = &raw const *recording.shared as *mut c_void;
@@ -240,12 +242,17 @@ mod tests {
     }
 
     #[test]
-    fn append_stops_at_the_cap_and_says_so_once() {
-        let mut samples = vec![0.0; MAX_SAMPLES - 10];
+    fn append_signals_each_chunk_once_and_keeps_the_rest() {
+        let mut samples = vec![0.0; CHUNK_SAMPLES - 10];
         assert!(!append(&mut samples, &[0.0; 5]));
         assert!(append(&mut samples, &[0.0; 20]));
-        assert_eq!(samples.len(), MAX_SAMPLES);
+        assert_eq!(samples.len(), CHUNK_SAMPLES + 15);
+        // Until the session takes the chunk, the next buffers do not signal again.
         assert!(!append(&mut samples, &[0.0; 20]));
-        assert_eq!(samples.len(), MAX_SAMPLES);
+        assert_eq!(samples.len(), CHUNK_SAMPLES + 35);
+        // Once taken, the next minute signals again.
+        samples.clear();
+        assert!(!append(&mut samples, &[0.0; CHUNK_SAMPLES - 1]));
+        assert!(append(&mut samples, &[0.0; 1]));
     }
 }

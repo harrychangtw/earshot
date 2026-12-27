@@ -1,7 +1,7 @@
-//! One dictation after another: what happens at each key command, at the cap and when a
-//! transcript is done. The microphone, the model and the screen sit behind `Stage`.
+//! One dictation after another: what happens at each key command, at each minute of a long hold
+//! and when a transcript is done. The microphone, the model and the screen sit behind `Stage`.
 
-use crate::audio::{MAX_SAMPLES, SAMPLE_RATE, has_speech};
+use crate::audio::{SAMPLE_RATE, has_speech};
 use crate::hotkey::Command;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -12,8 +12,8 @@ const TAP: usize = SAMPLE_RATE * 3 / 10;
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Key(Command, Instant),
-    /// Recording number `.0` reached the cap.
-    Full(u64),
+    /// Recording number `.0` has a minute of sound to transcribe; the hold goes on.
+    Chunk(u64),
     /// A transcript was inserted, or not.
     Done(Result<(), Problem>),
 }
@@ -72,6 +72,8 @@ pub enum Status {
 pub trait Stage {
     /// Opens the microphone for recording `id`.
     fn open(&mut self, id: u64) -> Result<(), Problem>;
+    /// Takes the sound so far, leaving the microphone open for the rest of a long hold.
+    fn chunk(&mut self) -> Vec<f32>;
     /// Closes the microphone and returns the sound.
     fn close(&mut self) -> Vec<f32>;
     /// Transcribes and inserts, or only copies to the clipboard when `copy`, then reports
@@ -85,8 +87,9 @@ pub struct Session<S> {
     /// Number of the latest recording.
     id: u64,
     recording: bool,
-    /// The last recording was cut off at the cap.
-    capped: bool,
+    /// Sound heard in the current recording, and whether any of it was speech.
+    length: usize,
+    heard: bool,
     /// Transcripts not done yet, oldest first: `true` when only going to the clipboard. `Done`
     /// reports them in the same order.
     pending: VecDeque<bool>,
@@ -98,7 +101,8 @@ impl<S: Stage> Session<S> {
             stage,
             id: 0,
             recording: false,
-            capped: false,
+            length: 0,
+            heard: false,
             pending: VecDeque::new(),
         }
     }
@@ -115,7 +119,8 @@ impl<S: Stage> Session<S> {
                 match self.stage.open(self.id) {
                     Ok(()) => {
                         self.recording = true;
-                        self.capped = false;
+                        self.length = 0;
+                        self.heard = false;
                         self.stage.show(Status::Listening);
                     }
                     Err(problem) => self.report(&problem),
@@ -129,17 +134,16 @@ impl<S: Stage> Session<S> {
                 self.stage.show(Status::Idle);
             }
             Event::Key(..) => {}
-            Event::Full(id) if self.recording && id == self.id => {
-                self.capped = true;
-                self.finish(Instant::now(), false);
+            // A minute has passed and the key is still held: transcribe it now, keep recording,
+            // and stay listening.
+            Event::Chunk(id) if self.recording && id == self.id => {
+                let samples = self.stage.chunk();
+                self.length += samples.len();
+                self.send(samples, Instant::now(), false);
             }
-            Event::Full(_) => {}
+            Event::Chunk(_) => {}
             // A later recording already has the overlay.
             Event::Done(_) if self.recording || !self.pending.is_empty() => {}
-            Event::Done(Ok(())) if self.capped => self.stage.show(Status::Message {
-                text: "Stopped at 60 seconds, the longest recording".into(),
-                beep: false,
-            }),
             Event::Done(Ok(())) if copied => self.stage.show(Status::Message {
                 text: "Copied to clipboard".into(),
                 beep: false,
@@ -149,19 +153,33 @@ impl<S: Stage> Session<S> {
         }
     }
 
+    /// Sends a chunk to be transcribed if it holds speech, leaving the pill as it is.
+    fn send(&mut self, samples: Vec<f32>, at: Instant, copy: bool) {
+        if samples.len() < TAP || !has_speech(&samples) {
+            return;
+        }
+        self.heard = true;
+        self.pending.push_back(copy);
+        self.stage.transcribe(samples, at, copy);
+    }
+
     fn finish(&mut self, at: Instant, copy: bool) {
         self.recording = false;
         let samples = self.stage.close();
-        // `Event::Full` may still be on its way: the sound itself says the cap was reached.
-        self.capped = samples.len() >= MAX_SAMPLES;
-        if samples.len() < TAP {
-            self.stage.show(Status::Idle);
-        } else if !has_speech(&samples) {
-            self.report(&Problem::NoSpeech);
-        } else {
+        self.length += samples.len();
+        if samples.len() >= TAP && has_speech(&samples) {
+            self.heard = true;
             self.pending.push_back(copy);
             self.stage.show(Status::Writing);
             self.stage.transcribe(samples, at, copy);
+        } else if !self.heard && self.length >= TAP {
+            // Nothing in the whole hold was speech, however many silent chunks it took.
+            self.report(&Problem::NoSpeech);
+        } else if self.pending.is_empty() {
+            self.stage.show(Status::Idle);
+        } else {
+            // Chunks taken during the hold are still being written: keep the pill for them.
+            self.stage.show(Status::Writing);
         }
     }
 
@@ -180,6 +198,9 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         sound: Vec<f32>,
+        /// Sound the microphone hands over at each minute of a long hold.
+        chunks: VecDeque<Vec<f32>>,
+        chunk_calls: usize,
         refuse: Option<Problem>,
         open: bool,
         transcribed: Vec<usize>,
@@ -198,6 +219,11 @@ mod tests {
                     Ok(())
                 }
             }
+        }
+        fn chunk(&mut self) -> Vec<f32> {
+            assert!(self.open);
+            self.chunk_calls += 1;
+            self.chunks.pop_front().unwrap_or_default()
         }
         fn close(&mut self) -> Vec<f32> {
             assert!(std::mem::take(&mut self.open));
@@ -331,17 +357,51 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupt_at_the_cap_still_says_it_stopped_at_60_seconds() {
-        let mut s = session(0.1, MAX_SAMPLES);
+    fn a_long_hold_transcribes_each_minute_and_the_tail_while_staying_listening() {
+        let minute = SAMPLE_RATE * 60;
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.stage.chunks.push_back(vec![0.1; minute]);
         s.on(key(Command::Start));
-        s.on(key(Command::Interrupt));
-        s.on(Event::Full(1));
-        assert_eq!(s.stage.copies, [true]);
+        s.on(Event::Chunk(1));
+        assert_eq!(s.stage.transcribed, [minute]);
+        assert_eq!(s.stage.copies, [false]);
+        // Still held: the pill keeps listening, and a chunk that lands now is not the end.
+        assert_eq!(s.stage.shown, [Status::Listening]);
         s.on(Event::Done(Ok(())));
-        assert!(matches!(
-            s.stage.shown.last(),
-            Some(Status::Message { text, .. }) if text.contains("60 seconds")
-        ));
+        assert_eq!(s.stage.shown, [Status::Listening]);
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.transcribed, [minute, SAMPLE_RATE]);
+        assert_eq!(s.stage.copies, [false, false]);
+        s.on(Event::Done(Ok(())));
+        assert_eq!(
+            s.stage.shown,
+            [Status::Listening, Status::Writing, Status::Done]
+        );
+    }
+
+    #[test]
+    fn a_silent_chunk_is_skipped_and_a_silent_long_hold_says_no_speech() {
+        let mut s = session(0.001, SAMPLE_RATE);
+        s.stage.chunks.push_back(vec![0.001; SAMPLE_RATE * 60]);
+        s.on(key(Command::Start));
+        s.on(Event::Chunk(1));
+        assert!(s.stage.transcribed.is_empty());
+        assert_eq!(s.stage.shown, [Status::Listening]);
+        s.on(key(Command::Finish));
+        assert!(s.stage.transcribed.is_empty());
+        assert_eq!(s.stage.shown.last(), Some(&message(Problem::NoSpeech)));
+    }
+
+    #[test]
+    fn a_chunk_still_being_written_when_the_key_is_released_keeps_the_pill() {
+        let mut s = session(0.001, 0);
+        s.stage.chunks.push_back(vec![0.1; SAMPLE_RATE * 60]);
+        s.on(key(Command::Start));
+        s.on(Event::Chunk(1));
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.shown, [Status::Listening, Status::Writing]);
+        s.on(Event::Done(Ok(())));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
     }
 
     #[test]
@@ -375,28 +435,16 @@ mod tests {
     }
 
     #[test]
-    fn the_cap_transcribes_and_the_late_release_does_nothing() {
-        let mut s = session(0.1, MAX_SAMPLES);
-        s.on(key(Command::Start));
-        s.on(Event::Full(1));
-        s.on(key(Command::Finish));
-        assert_eq!(s.stage.transcribed, [MAX_SAMPLES]);
-        s.on(Event::Done(Ok(())));
-        let message = Status::Message {
-            text: "Stopped at 60 seconds, the longest recording".into(),
-            beep: false,
-        };
-        assert_eq!(s.stage.shown.last(), Some(&message));
-    }
-
-    #[test]
-    fn a_cap_from_the_recording_before_is_ignored() {
+    fn a_chunk_from_the_recording_before_is_ignored() {
         let mut s = session(0.1, SAMPLE_RATE);
+        s.stage.chunks.push_back(vec![0.1; SAMPLE_RATE * 60]);
         s.on(key(Command::Start));
         s.on(key(Command::Finish));
+        s.on(Event::Done(Ok(())));
         s.on(key(Command::Start));
-        s.on(Event::Full(1));
+        s.on(Event::Chunk(1));
         assert!(s.stage.open);
+        assert_eq!(s.stage.chunk_calls, 0);
         assert_eq!(s.stage.transcribed.len(), 1);
     }
 
