@@ -1,6 +1,7 @@
 //! Microphone capture: 16 kHz mono in memory, open only between `start` and `finish`.
 
 use crate::ffi::*;
+use objc2_foundation::NSString;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
@@ -65,6 +66,215 @@ fn append(samples: &mut Vec<f32>, new: &[f32]) -> bool {
     before < CHUNK_SAMPLES && samples.len() >= CHUNK_SAMPLES
 }
 
+/// Which microphone to open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// The Mac's built-in microphone; the system default if there is none.
+    BuiltIn,
+    /// Whatever macOS uses as its default input.
+    Default,
+    /// The input whose name matches this text, ignoring case; the system default if none does.
+    Named(String),
+}
+
+impl Input {
+    /// Reads the `input_device` setting: "built-in" (the default), "default", or a device name.
+    pub fn parse(value: &str) -> Input {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("built-in")
+            || trimmed.eq_ignore_ascii_case("builtin")
+        {
+            Input::BuiltIn
+        } else if trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("system")
+        {
+            Input::Default
+        } else {
+            Input::Named(trimmed.to_string())
+        }
+    }
+}
+
+/// An input-capable audio device, as the Hardware Abstraction Layer sees it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Device {
+    pub name: String,
+    pub uid: String,
+    pub built_in: bool,
+}
+
+/// Picks the device `input` asks for from `devices`. `None` means the system default.
+pub fn choose<'a>(input: &Input, devices: &'a [Device]) -> Option<&'a Device> {
+    match input {
+        Input::Default => None,
+        Input::BuiltIn => devices.iter().find(|d| d.built_in),
+        Input::Named(name) => {
+            let want = name.to_lowercase();
+            devices
+                .iter()
+                .find(|d| d.name.to_lowercase() == want)
+                .or_else(|| {
+                    devices
+                        .iter()
+                        .find(|d| d.name.to_lowercase().contains(&want))
+                })
+        }
+    }
+}
+
+fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress {
+        selector,
+        scope,
+        element: kAudioObjectPropertyElementMain,
+    }
+}
+
+fn property<T: Copy>(object: u32, selector: u32, scope: u32) -> Option<T> {
+    let addr = address(selector, scope);
+    let mut size = std::mem::size_of::<T>() as u32;
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            &addr,
+            0,
+            null(),
+            &mut size,
+            value.as_mut_ptr().cast(),
+        )
+    };
+    (status == 0 && size as usize == std::mem::size_of::<T>())
+        .then(|| unsafe { value.assume_init() })
+}
+
+fn string_property(object: u32, selector: u32) -> Option<String> {
+    let cf: CFTypeRef = property(object, selector, kAudioObjectPropertyScopeGlobal)?;
+    if cf.is_null() {
+        return None;
+    }
+    // SAFETY: Core Audio returns a CFString (bridged to NSString) that this call owns.
+    let text = unsafe { (*(cf as *const NSString)).to_string() };
+    unsafe { CFRelease(cf) };
+    Some(text)
+}
+
+#[repr(C)]
+struct AudioBuffer {
+    channels: u32,
+    byte_size: u32,
+    data: *mut c_void,
+}
+
+/// A variable-length Core Audio list of buffers.
+#[repr(C)]
+struct AudioBufferList {
+    count: u32,
+    buffers: [AudioBuffer; 1],
+}
+
+/// Audio devices report input channels in an AudioBufferList: a buffer count, then each
+/// AudioBuffer's channel count, byte size and pointer.
+fn input_channels(id: u32) -> usize {
+    let addr = address(
+        kAudioDevicePropertyStreamConfiguration,
+        kAudioObjectPropertyScopeInput,
+    );
+    let mut size = 0u32;
+    if unsafe { AudioObjectGetPropertyDataSize(id, &addr, 0, null(), &mut size) } != 0
+        || size < std::mem::offset_of!(AudioBufferList, buffers) as u32
+    {
+        return 0;
+    }
+    let mut bytes = vec![0u8; size as usize];
+    if unsafe {
+        AudioObjectGetPropertyData(id, &addr, 0, null(), &mut size, bytes.as_mut_ptr().cast())
+    } != 0
+    {
+        return 0;
+    }
+    let len = (size as usize).min(bytes.len());
+    let count = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let start = std::mem::offset_of!(AudioBufferList, buffers);
+    let stride = std::mem::size_of::<AudioBuffer>();
+    let mut channels = 0;
+    for i in 0..count {
+        let at = start + i * stride;
+        if at + std::mem::size_of::<u32>() > len {
+            break;
+        }
+        channels +=
+            u32::from_ne_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+    }
+    channels
+}
+
+fn input_devices() -> Vec<Device> {
+    let addr = address(
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+    );
+    let mut size = 0u32;
+    if unsafe {
+        AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, null(), &mut size)
+    } != 0
+    {
+        return Vec::new();
+    }
+    let mut ids = vec![0u32; size as usize / std::mem::size_of::<u32>()];
+    if unsafe {
+        AudioObjectGetPropertyData(
+            kAudioObjectSystemObject,
+            &addr,
+            0,
+            null(),
+            &mut size,
+            ids.as_mut_ptr().cast(),
+        )
+    } != 0
+    {
+        return Vec::new();
+    }
+    ids.truncate((size as usize / std::mem::size_of::<u32>()).min(ids.len()));
+    ids.into_iter()
+        .filter_map(|id| {
+            let alive: u32 = property(
+                id,
+                kAudioDevicePropertyDeviceIsAlive,
+                kAudioObjectPropertyScopeGlobal,
+            )?;
+            if alive == 0 || input_channels(id) == 0 {
+                return None;
+            }
+            let transport: u32 = property(
+                id,
+                kAudioDevicePropertyTransportType,
+                kAudioObjectPropertyScopeGlobal,
+            )?;
+            let name = string_property(id, kAudioObjectPropertyName)?;
+            let uid = string_property(id, kAudioDevicePropertyDeviceUID)?;
+            Some(Device {
+                name,
+                uid,
+                built_in: transport == kAudioDeviceTransportTypeBuiltIn,
+            })
+        })
+        .collect()
+}
+
+/// The UID of the device the setting asks for, or `None` to leave the queue on the system
+/// default: a Mac without a built-in microphone, or an override that is not connected.
+fn selected_uid(input: &Input) -> Option<String> {
+    let devices = input_devices();
+    if let Some(device) = choose(input, &devices) {
+        return Some(device.uid.clone());
+    }
+    if let Input::Named(name) = input {
+        eprintln!("earshot: no microphone named {name:?}; using the system default");
+    }
+    None
+}
+
 struct Shared {
     samples: Mutex<Vec<f32>>,
     on_chunk: Box<dyn Fn() + Send + Sync>,
@@ -112,9 +322,12 @@ fn check(call: &str, status: i32) -> Result<(), String> {
 }
 
 impl Recording {
-    /// Opens the default input. `on_chunk` runs on an audio thread each time a minute of sound
-    /// has arrived, until the session takes it.
-    pub fn start(on_chunk: impl Fn() + Send + Sync + 'static) -> Result<Recording, String> {
+    /// Opens the input `input` asks for. `on_chunk` runs on an audio thread each time a minute of
+    /// sound has arrived, until the session takes it.
+    pub fn start(
+        input: &Input,
+        on_chunk: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Recording, String> {
         LEVEL.store(0, Ordering::Relaxed);
         let format = AudioStreamBasicDescription {
             sample_rate: SAMPLE_RATE as f64,
@@ -148,6 +361,22 @@ impl Recording {
                     &mut recording.queue,
                 ),
             )?;
+            if let Some(uid) = selected_uid(input) {
+                // kAudioQueueProperty_CurrentDevice takes the device's UID as a CFString.
+                let ns = NSString::from_str(&uid);
+                let value: CFTypeRef = &*ns as *const NSString as CFTypeRef;
+                let status = AudioQueueSetProperty(
+                    recording.queue,
+                    kAudioQueuePropertyCurrentDevice,
+                    (&value as *const CFTypeRef).cast(),
+                    std::mem::size_of::<CFTypeRef>() as u32,
+                );
+                if status != 0 {
+                    eprintln!(
+                        "earshot: could not select microphone {uid:?} ({status}); using the system default"
+                    );
+                }
+            }
             for _ in 0..BUFFERS {
                 let mut buffer = null_mut();
                 check(
@@ -254,5 +483,68 @@ mod tests {
         samples.clear();
         assert!(!append(&mut samples, &[0.0; CHUNK_SAMPLES - 1]));
         assert!(append(&mut samples, &[0.0; 1]));
+    }
+
+    fn device(name: &str, built_in: bool) -> Device {
+        Device {
+            name: name.into(),
+            uid: format!("uid-{name}"),
+            built_in,
+        }
+    }
+
+    #[test]
+    fn input_setting_reads_special_values_and_names() {
+        assert_eq!(Input::parse(""), Input::BuiltIn);
+        assert_eq!(Input::parse("built-in"), Input::BuiltIn);
+        assert_eq!(Input::parse(" Built-In "), Input::BuiltIn);
+        assert_eq!(Input::parse("default"), Input::Default);
+        assert_eq!(Input::parse("AirPods"), Input::Named("AirPods".into()));
+    }
+
+    #[test]
+    fn the_built_in_microphone_wins_over_airpods() {
+        let devices = [
+            device("Harry's AirPods Pro", false),
+            device("MacBook Pro Microphone", true),
+        ];
+        assert_eq!(
+            choose(&Input::BuiltIn, &devices).unwrap().uid,
+            "uid-MacBook Pro Microphone"
+        );
+        assert_eq!(choose(&Input::Default, &devices), None);
+        assert_eq!(
+            choose(&Input::Named("airpods".into()), &devices)
+                .unwrap()
+                .uid,
+            "uid-Harry's AirPods Pro"
+        );
+    }
+
+    #[test]
+    fn a_named_input_matches_exactly_first_then_by_part() {
+        let devices = [
+            device("AirPods", false),
+            device("Studio Display Microphone", true),
+        ];
+        assert_eq!(
+            choose(&Input::Named("AIRPODS".into()), &devices)
+                .unwrap()
+                .uid,
+            "uid-AirPods"
+        );
+        assert_eq!(
+            choose(&Input::Named("display".into()), &devices)
+                .unwrap()
+                .uid,
+            "uid-Studio Display Microphone"
+        );
+        assert_eq!(choose(&Input::Named("Blue Yeti".into()), &devices), None);
+    }
+
+    #[test]
+    fn without_a_built_in_input_the_default_is_kept() {
+        let devices = [device("AirPods", false)];
+        assert_eq!(choose(&Input::BuiltIn, &devices), None);
     }
 }

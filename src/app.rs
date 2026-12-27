@@ -1,15 +1,18 @@
 //! The running app: menu-bar item, overlay, key tap, microphone and model thread.
 
-use crate::audio::Recording;
+use crate::ask::Answer;
+use crate::audio::{Input, Recording};
 use crate::command;
 use crate::config::Config;
 use crate::ffi::{AXIsProcessTrustedWithOptions, CFTypeRef, kAXTrustedCheckOptionPrompt};
 use crate::insert::{front_app, restore_now};
 use crate::menu::Menu;
 use crate::overlay::{Hooks, Overlay};
+use crate::reports::{self, Reports};
 use crate::session::{Event, Problem, Session, Stage, Status, Task};
+use crate::tap::CardKeys;
 use crate::writer::{Job, spawn};
-use crate::{microphone, model, tap};
+use crate::{ipc, microphone, model, tap};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
@@ -37,6 +40,9 @@ const TRUST_RECHECK: Duration = Duration::from_secs(60);
 struct Screen {
     menu: Menu,
     overlay: Overlay,
+    reports: Reports,
+    /// Hands overlay timers back to the session thread.
+    events: Sender<Event>,
 }
 
 thread_local! {
@@ -46,7 +52,16 @@ thread_local! {
 
 /// Shows `status` from any thread.
 fn show(status: Status) {
-    let listening = matches!(status, Status::Listening | Status::CommandListening);
+    let listening = match &status {
+        Status::Listening | Status::CommandListening => true,
+        Status::Reply(reply) => reply.listening,
+        _ => false,
+    };
+    tap::set_card_keys(match status {
+        Status::Question(_) => CardKeys::Question,
+        Status::Reply(_) => CardKeys::Reply,
+        _ => CardKeys::None,
+    });
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("the main queue");
         SCREEN.with_borrow_mut(|s| {
@@ -62,6 +77,17 @@ fn expire(shown: u64) {
     SCREEN.with_borrow_mut(|s| {
         if let Some(s) = s {
             s.overlay.expire(shown);
+        }
+    });
+}
+
+/// A full reply card has been up for its full time: let the session fold it.
+fn expire_reply(shown: u64) {
+    SCREEN.with_borrow(|s| {
+        if let Some(s) = s
+            && s.overlay.showing(shown)
+        {
+            let _ = s.events.send(Event::ReplyExpired);
         }
     });
 }
@@ -82,6 +108,42 @@ fn motion() {
     });
 }
 
+/// Shows a director's report from any thread.
+fn report(text: String) {
+    DispatchQueue::main().exec_async(move || with_reports(|r| r.add(&text)));
+}
+
+fn with_reports(f: impl FnOnce(&mut Reports)) {
+    SCREEN.with_borrow_mut(|s| {
+        if let Some(s) = s {
+            f(&mut s.reports);
+        }
+    });
+}
+
+const REPORT_HOOKS: reports::Hooks = reports::Hooks {
+    expire: |id, run| with_reports(|r| r.expire(id, run)),
+    // Moving a circle can itself report the pointer, while the screen is borrowed.
+    pointer: |clicked| {
+        DispatchQueue::main().exec_async(move || with_reports(|r| r.pointer(clicked)));
+    },
+    motion: || with_reports(Reports::motion_tick),
+};
+
+/// Brings up the director's window, from the menu.
+pub fn show_director() {
+    let _ = std::thread::Builder::new()
+        .name("earshot-show-director".into())
+        .spawn(|| {
+            if let Err(why) = crate::director::show() {
+                show(Status::Message {
+                    text: why,
+                    beep: false,
+                });
+            }
+        });
+}
+
 fn warn(text: String) {
     eprintln!("earshot: {text}");
     show(Status::Message { text, beep: true });
@@ -90,6 +152,8 @@ fn warn(text: String) {
 /// The real microphone, model and screen.
 struct Mac {
     recording: Option<Recording>,
+    /// Which microphone to open, from the `input_device` setting.
+    input: Input,
     /// The app in front when the hold began: every part of the dictation goes there.
     target: Option<i32>,
     jobs: Sender<Job>,
@@ -99,8 +163,10 @@ struct Mac {
     latest: Arc<AtomicU64>,
 }
 
-impl Stage for Mac {
-    fn open(&mut self, id: u64) -> Result<(), Problem> {
+impl Mac {
+    /// Opens the microphone for recording `id`. A recording that supersedes drops an older
+    /// in-flight command only once it really opened; a spoken answer does not supersede.
+    fn open_mic(&mut self, id: u64, supersede: bool) -> Result<(), Problem> {
         if !microphone::granted() {
             microphone::ask();
             return Err(Problem::MicrophoneDenied);
@@ -110,19 +176,39 @@ impl Stage for Mac {
         }
         // Loads while the user talks, if it was freed.
         let _ = self.jobs.send(Job::Warm);
-        self.target = front_app();
+        if supersede {
+            self.target = front_app();
+        }
         let events = self.events.clone();
-        let recording = Recording::start(move || {
+        let recording = Recording::start(&self.input, move || {
             let _ = events.send(Event::Chunk(id));
         });
         self.recording = Some(recording.map_err(Problem::Failed)?);
-        // Only a recording that really opened may drop an older in-flight command.
-        self.latest.store(id, Ordering::SeqCst);
+        if supersede {
+            self.latest.store(id, Ordering::SeqCst);
+        }
         Ok(())
+    }
+}
+
+impl Stage for Mac {
+    fn open(&mut self, id: u64) -> Result<(), Problem> {
+        self.open_mic(id, true)
+    }
+
+    fn open_answer(&mut self, id: u64) -> Result<(), Problem> {
+        self.open_mic(id, false)
+    }
+
+    fn answer(&mut self, ask_id: u64, answer: Answer) {
+        crate::ask::resolve(ask_id, answer);
     }
 
     fn chunk(&mut self) -> Vec<f32> {
-        self.recording.as_ref().map(|r| r.take()).unwrap_or_default()
+        self.recording
+            .as_ref()
+            .map(|r| r.take())
+            .unwrap_or_default()
     }
 
     fn close(&mut self) -> Vec<f32> {
@@ -134,18 +220,19 @@ impl Stage for Mac {
             id,
             samples,
             released,
-            target: if task == Task::Copy { None } else { self.target },
+            target: if task == Task::Copy {
+                None
+            } else {
+                self.target
+            },
             task,
         });
     }
 
-    fn classify(&mut self, id: u64, text: String, target: Option<i32>, released: Instant) {
-        let _ = self.commands.send(command::Job::Route(command::Request {
-            id,
-            text,
-            target,
-            released,
-        }));
+    fn classify(&mut self, id: u64, text: String, released: Instant) {
+        let _ = self
+            .commands
+            .send(command::Job::Route(command::Request { id, text, released }));
     }
 
     fn command_started(&mut self) {
@@ -155,6 +242,20 @@ impl Stage for Mac {
     fn show(&mut self, status: Status) {
         show(status);
     }
+
+    fn report(&mut self, text: String) {
+        report(text);
+    }
+
+    fn tokens(&mut self, tokens: String) {
+        DispatchQueue::main().exec_async(move || {
+            SCREEN.with_borrow_mut(|s| {
+                if let Some(s) = s {
+                    s.overlay.tokens(tokens);
+                }
+            });
+        });
+    }
 }
 
 /// Runs until Quit.
@@ -163,16 +264,20 @@ pub fn run() {
     quit_on_signals();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let (events, incoming) = channel();
     SCREEN.set(Some(Screen {
         menu: Menu::new(mtm),
         overlay: Overlay::new(
             Hooks {
                 expire,
+                expire_reply,
                 tick,
                 motion,
             },
             mtm,
         ),
+        reports: Reports::new(REPORT_HOOKS, mtm),
+        events: events.clone(),
     }));
     restore_at_quit();
     let trust = watch_accessibility();
@@ -182,7 +287,7 @@ pub fn run() {
     });
     std::thread::Builder::new()
         .name("earshot-session".into())
-        .spawn(move || dictate(config, trust))
+        .spawn(move || dictate(config, trust, events, incoming))
         .expect("a thread");
     app.run();
 }
@@ -268,10 +373,18 @@ fn watch_accessibility() -> Receiver<()> {
 }
 
 /// Waits for the permissions, then handles events for as long as the app runs.
-fn dictate(config: Config, trust: Receiver<()>) {
-    let (events, incoming) = channel();
+fn dictate(config: Config, trust: Receiver<()>, events: Sender<Event>, incoming: Receiver<Event>) {
     let latest = Arc::new(AtomicU64::new(0));
-    let commands = command::spawn(config.commands.clone(), events.clone(), latest.clone());
+    let input = Input::parse(&config.input_device);
+    let (commands, director) =
+        command::spawn(config.commands.clone(), events.clone(), latest.clone());
+    if let Err(e) = ipc::serve(ipc::Context {
+        events: events.clone(),
+        commands: commands.clone(),
+        director,
+    }) {
+        eprintln!("earshot: {e}");
+    }
     let jobs = spawn(config, events.clone());
     microphone::ask();
     if model::present() {
@@ -298,6 +411,7 @@ fn dictate(config: Config, trust: Receiver<()>) {
     eprintln!("earshot: ready");
     let mut session = Session::new(Mac {
         recording: None,
+        input,
         target: None,
         jobs,
         commands,

@@ -3,12 +3,66 @@
 #![allow(non_upper_case_globals)]
 
 use crate::ffi::*;
-use crate::hotkey::{Chord, Command, Hotkey, Input, LEFT_SHIFT, RIGHT_OPTION, RIGHT_SHIFT};
+use crate::hotkey::{
+    AnswerKey, Chord, Command, Hotkey, Input, LEFT_SHIFT, RIGHT_OPTION, RIGHT_SHIFT,
+};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use std::time::Instant;
+
+/// The keys that belong to the card on the capsule, and do not reach the focused app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardKeys {
+    /// No card is up.
+    None,
+    /// A question: 1 to 9, the arrows, Enter and Esc answer it.
+    Question,
+    /// A reply: Esc dismisses it, and the user types on in the app.
+    Reply,
+}
+
+static CARD_KEYS: AtomicU8 = AtomicU8::new(CardKeys::None as u8);
+
+/// Tells the tap which card is up.
+pub fn set_card_keys(keys: CardKeys) {
+    CARD_KEYS.store(keys as u8, Ordering::SeqCst);
+}
+
+/// The key for the card on the capsule, out of all keys typed.
+fn card_key(key: u16, card: u8) -> Option<AnswerKey> {
+    answer_key(key).filter(|key| {
+        card == CardKeys::Question as u8
+            || (card == CardKeys::Reply as u8 && *key == AnswerKey::Escape)
+    })
+}
+
+/// The answer key `key` stands for, when a question is on screen.
+fn answer_key(key: u16) -> Option<AnswerKey> {
+    Some(match key {
+        // 1 to 9 on the main keyboard.
+        18 => AnswerKey::Digit(1),
+        19 => AnswerKey::Digit(2),
+        20 => AnswerKey::Digit(3),
+        21 => AnswerKey::Digit(4),
+        23 => AnswerKey::Digit(5),
+        22 => AnswerKey::Digit(6),
+        26 => AnswerKey::Digit(7),
+        28 => AnswerKey::Digit(8),
+        25 => AnswerKey::Digit(9),
+        // 1 to 4 on the numeric keypad.
+        83 => AnswerKey::Digit(1),
+        84 => AnswerKey::Digit(2),
+        85 => AnswerKey::Digit(3),
+        86 => AnswerKey::Digit(4),
+        126 => AnswerKey::Up,
+        125 => AnswerKey::Down,
+        36 | 76 => AnswerKey::Enter,
+        53 => AnswerKey::Escape,
+        _ => return None,
+    })
+}
 
 /// Receives each command with the moment its key event reached the tap.
 pub type Sink = Box<dyn Fn(Command, Instant) + Send + Sync>;
@@ -128,6 +182,16 @@ extern "C" fn on_event(_: *mut c_void, ty: u32, event: CGEventRef, _: *mut c_voi
     };
     if mark == OWN_EVENT {
         return event;
+    }
+    // While a card is on the capsule, its keys go to it instead of reaching the focused app. A
+    // held digit repeats without a new answer.
+    if let Some(answer) = card_key(key, CARD_KEYS.load(Ordering::SeqCst))
+        && (ty == kCGEventKeyDown || ty == kCGEventKeyUp)
+    {
+        if ty == kCGEventKeyDown && !repeat {
+            send(Some(Command::Answer(answer)), at);
+        }
+        return std::ptr::null_mut();
     }
     let input = match input_of(ty, key, repeat, flags) {
         // Pressed in the middle of a drag, Option belongs to the drag.
@@ -291,5 +355,15 @@ mod tests {
                 repeat: false
             })
         );
+    }
+
+    #[test]
+    fn a_reply_takes_only_esc_and_a_question_its_answers() {
+        let (one, esc, a) = (18, 53, 0);
+        let on = |card: CardKeys| [one, esc, a].map(|key| card_key(key, card as u8));
+        let (digit, escape) = (Some(AnswerKey::Digit(1)), Some(AnswerKey::Escape));
+        assert_eq!(on(CardKeys::None), [None, None, None]);
+        assert_eq!(on(CardKeys::Question), [digit, escape, None]);
+        assert_eq!(on(CardKeys::Reply), [None, escape, None]);
     }
 }

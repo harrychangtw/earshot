@@ -1,13 +1,44 @@
 //! One dictation after another: what happens at each key command, at each minute of a long hold
 //! and when a transcript is done. The microphone, the model and the screen sit behind `Stage`.
 
+use crate::ask::{Answer, Ask};
 use crate::audio::{SAMPLE_RATE, has_speech};
-use crate::hotkey::Command;
+use crate::hotkey::{AnswerKey, Command};
 use std::collections::VecDeque;
 use std::time::Instant;
 
 /// Shorter recordings are taps, not talking: they end without a message.
 const TAP: usize = SAMPLE_RATE * 3 / 10;
+
+/// What the question capsule is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskPhase {
+    /// Waiting for a number key, Enter, Esc or a spoken answer.
+    Idle,
+    /// The microphone is open for a spoken answer.
+    Listening,
+    /// A spoken answer is being transcribed.
+    Writing,
+}
+
+/// The question on the capsule and what is happening to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionView {
+    pub ask: Ask,
+    /// The option highlighted for Up/Down and Enter, counted from 0.
+    pub selected: usize,
+    pub phase: AskPhase,
+}
+
+/// A reply from the director on its card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyView {
+    pub text: String,
+    /// The microphone is open for the next command, which answers it.
+    pub listening: bool,
+    /// The card has been up long enough and has folded into a single compact line.
+    pub collapsed: bool,
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -20,8 +51,6 @@ pub enum Event {
     CommandText {
         id: u64,
         text: String,
-        /// The app in front when the keys were released, for a fallback paste.
-        target: Option<i32>,
         released: Instant,
     },
     /// What a command is doing right now, for a pill that describes it.
@@ -29,11 +58,27 @@ pub enum Event {
         id: u64,
         text: String,
     },
-    /// A command finished: its actions ran, or it fell back to pasting.
+    /// How many tokens the director has written for a command so far, such as `1.2k`.
+    Tokens {
+        id: u64,
+        tokens: String,
+    },
+    /// A command finished: its director exited, or failed.
     CommandDone {
         id: u64,
         outcome: Result<Finished, Problem>,
     },
+    /// A Claude session asked the user a question.
+    Ask(Ask),
+    /// The director reported what it has just done, in one line.
+    Report(String),
+    /// A spoken answer to the question on screen was transcribed.
+    AnswerText {
+        id: u64,
+        result: Result<String, Problem>,
+    },
+    /// The reply card has been up for its full time: fold it into a compact line.
+    ReplyExpired,
 }
 
 /// How a command finished.
@@ -41,9 +86,10 @@ pub enum Event {
 pub enum Finished {
     /// The actions ran.
     Acted,
-    /// No action ran, so the transcript was pasted. `None` lands like a dictation;
-    /// `Some(note)` shows the note instead.
-    Pasted(Option<String>),
+    /// No action ran: the pill shows `note`. Command text is never inserted into the app.
+    Nothing(String),
+    /// The director had something to say, in Markdown: it stays up until the user is done with it.
+    Reply(String),
 }
 
 /// What a recording is for.
@@ -53,8 +99,10 @@ pub enum Task {
     Insert,
     /// An interrupted recording: copy the transcript to the clipboard only.
     Copy,
-    /// A spoken command: route it through Roost.
+    /// A spoken command: run the director for it.
     Command,
+    /// A spoken answer to a question on the capsule.
+    Answer,
 }
 
 /// Why nothing was inserted.
@@ -112,6 +160,10 @@ pub enum Status {
         text: String,
         beep: bool,
     },
+    /// A question from a Claude session, expanded on the capsule for the user to answer.
+    Question(QuestionView),
+    /// What the director said, on a card that stays until it is dismissed or answered.
+    Reply(ReplyView),
 }
 
 /// Everything a session does to the world.
@@ -125,10 +177,21 @@ pub trait Stage {
     /// Transcribes the recording and either inserts it, copies it, or routes a command.
     fn transcribe(&mut self, id: u64, samples: Vec<f32>, released: Instant, task: Task);
     /// Asks the router what the command transcript means and carries it out.
-    fn classify(&mut self, id: u64, text: String, target: Option<i32>, released: Instant);
+    fn classify(&mut self, id: u64, text: String, released: Instant);
     /// The command key went down: let the stage warm whatever routing needs.
     fn command_started(&mut self) {}
+    /// Opens the microphone to record a spoken answer to a question. Unlike `open`, this does
+    /// not start a newer recording that supersedes the running command.
+    fn open_answer(&mut self, id: u64) -> Result<(), Problem> {
+        self.open(id)
+    }
+    /// Hands `answer` back to whoever asked question `ask_id`.
+    fn answer(&mut self, _ask_id: u64, _answer: Answer) {}
     fn show(&mut self, status: Status);
+    /// Shows a director's one-line report beside the pill, whatever the pill is doing.
+    fn report(&mut self, _text: String) {}
+    /// Counts the tokens the director has written, beside the progress the pill shows.
+    fn tokens(&mut self, _tokens: String) {}
 }
 
 /// How far the current command has got with the pill.
@@ -164,8 +227,22 @@ pub struct Session<S> {
     pending: VecDeque<bool>,
     /// The current command's progress on the pill, if one was just finished.
     run: Option<CommandRun>,
+    /// The recording id of the command whose director is running, while it is.
+    command_id: Option<u64>,
     /// An older plain transcript's failure or clipboard notice, held until the command lands.
     plain_notice: Option<PlainNotice>,
+    /// Questions waiting to be shown, oldest first.
+    asks: VecDeque<Ask>,
+    /// The question on the capsule, if one is showing.
+    question: Option<QuestionView>,
+    /// The director's reply, until it is dismissed or answered. A question goes on top of it.
+    reply: Option<ReplyView>,
+    /// The recording is a spoken answer, not dictation or a command.
+    answering: bool,
+    /// A status that arrived while a question was up, to show once it is answered.
+    deferred: Option<Status>,
+    /// The latest command progress text, restored after a question is answered.
+    progress: Option<String>,
 }
 
 fn plain_notice(result: Result<(), Problem>, copied: bool) -> Option<PlainNotice> {
@@ -199,7 +276,14 @@ impl<S: Stage> Session<S> {
             command_audio: Vec::new(),
             pending: VecDeque::new(),
             run: None,
+            command_id: None,
             plain_notice: None,
+            asks: VecDeque::new(),
+            question: None,
+            reply: None,
+            answering: false,
+            deferred: None,
+            progress: None,
         }
     }
 
@@ -210,25 +294,51 @@ impl<S: Stage> Session<S> {
             false
         };
         match event {
-            Event::Key(Command::Start, _) if !self.recording => self.start(false),
-            Event::Key(Command::StartVoice, _) if !self.recording => self.start(true),
-            Event::Key(Command::Upgrade, _) if self.recording && !self.command => {
+            // Right Option while a question is on screen records a spoken answer to it.
+            Event::Key(Command::Start, _) if !self.recording => {
+                if self.question.is_some() {
+                    self.start_answer();
+                } else {
+                    // With a reply up, it is the next command, which goes on with the director.
+                    self.start(self.reply.is_some());
+                }
+            }
+            // Right Shift is a new voice command: it dismisses the question and supersedes the
+            // director that asked it.
+            Event::Key(Command::StartVoice, _) if !self.recording => {
+                // Dismiss the question without letting the next queued one surface first: the
+                // new recording owns the capsule until it ends.
+                if let Some(view) = self.question.take() {
+                    self.answering = false;
+                    self.stage.answer(view.ask.id, Answer::Cancelled);
+                }
+                self.start(true);
+            }
+            // A command key during plain dictation turns the hold into a command, whichever
+            // start command the hotkey sent.
+            Event::Key(Command::Upgrade | Command::StartVoice, _)
+                if self.recording && !self.command && !self.answering =>
+            {
                 self.command = true;
                 self.stage.show(Status::CommandListening);
                 self.stage.command_started();
             }
             Event::Key(Command::Finish, at) if self.recording => self.finish(at, false),
-            Event::Key(Command::Interrupt, at) if self.recording => self.finish(at, true),
-            Event::Key(Command::Cancel, _) if self.recording => {
-                self.recording = false;
-                self.command = false;
-                self.command_audio.clear();
-                self.stage.close();
-                self.stage.show(Status::Idle);
+            Event::Key(Command::Interrupt, at) if self.recording && self.answering => {
+                self.finish(at, false)
             }
+            Event::Key(Command::Interrupt, at) if self.recording => self.finish(at, true),
+            Event::Key(Command::Cancel, _) if self.recording && self.answering => {
+                self.cancel_answer()
+            }
+            Event::Key(Command::Cancel, _) if self.recording => {
+                self.cancel_recording();
+            }
+            Event::Key(Command::Answer(key), _) => self.answer_key(key),
             Event::Key(..) => {}
             // A minute has passed and the key is still held: transcribe it now, keep recording,
-            // and stay listening.
+            // and stay listening. An answer is short: its sound stays buffered for the release.
+            Event::Chunk(id) if self.recording && id == self.id && self.answering => {}
             Event::Chunk(id) if self.recording && id == self.id => {
                 let samples = self.stage.chunk();
                 if self.command {
@@ -243,22 +353,22 @@ impl<S: Stage> Session<S> {
             // A later recording already has the overlay.
             Event::Done(_) if self.recording || !self.pending.is_empty() => {}
             Event::Done(result) => self.plain_done(result, copied),
-            Event::CommandText {
-                id,
-                text,
-                target,
-                released,
-            } => {
+            Event::CommandText { id, text, released } => {
                 if self.current(id) {
-                    self.stage.show(Status::Progress("Thinking…".into()));
+                    self.present(Status::Progress("Thinking…".into()));
                 }
-                self.stage.classify(id, text, target, released);
+                self.stage.classify(id, text, released);
             }
             Event::Progress { id, text } if self.current(id) => {
-                self.stage.show(Status::Progress(text));
+                self.present(Status::Progress(text));
             }
             Event::Progress { .. } => {}
-            Event::CommandDone { id, outcome } if id == self.id && !self.recording => {
+            Event::Tokens { id, tokens } if self.current(id) => self.stage.tokens(tokens),
+            Event::Tokens { .. } => {}
+            Event::CommandDone { id, outcome }
+                if self.command_id == Some(id) && !self.recording =>
+            {
+                self.cancel_owned();
                 if matches!(self.run, Some(CommandRun::Running(run_id)) if run_id == id) {
                     if self.pending.is_empty() {
                         self.run = None;
@@ -270,6 +380,35 @@ impl<S: Stage> Session<S> {
                 }
             }
             Event::CommandDone { .. } => {}
+            Event::Ask(ask) => {
+                // A question from a director that has already been replaced is cancelled
+                // instead of showing; a child session's question (no owner) always queues.
+                if let Some(owner) = ask.owner
+                    && self.command_id != Some(owner)
+                {
+                    self.stage.answer(ask.id, Answer::Cancelled);
+                } else {
+                    self.asks.push_back(ask);
+                    self.pump_ask();
+                }
+            }
+            // What was done stays done, so a report shows even when a newer recording has
+            // replaced its director.
+            Event::Report(text) => self.stage.report(text),
+            Event::ReplyExpired => self.collapse_reply(),
+            Event::AnswerText { id, result } => {
+                if id == self.id
+                    && self
+                        .question
+                        .as_ref()
+                        .is_some_and(|view| view.phase == AskPhase::Writing)
+                {
+                    match result {
+                        Ok(text) => self.resolve_ask(Answer::Text { text }),
+                        Err(_) => self.set_phase(AskPhase::Idle),
+                    }
+                }
+            }
         }
     }
 
@@ -280,22 +419,249 @@ impl<S: Stage> Session<S> {
                 self.id = id;
                 self.recording = true;
                 self.command = command;
+                self.answering = false;
                 self.length = 0;
                 self.heard = false;
                 self.command_audio.clear();
                 self.run = None;
+                self.command_id = None;
+                self.progress = None;
+                self.deferred = None;
                 self.plain_notice = None;
-                self.stage.show(if command {
-                    Status::CommandListening
-                } else {
-                    Status::Listening
-                });
+                // Any recording supersedes the running director and its questions.
+                self.cancel_owned();
+                if command {
+                    self.command_id = Some(id);
+                }
+                let status = match self.reply.as_mut() {
+                    Some(reply) => {
+                        reply.listening = true;
+                        Status::Reply(reply.clone())
+                    }
+                    None if command => Status::CommandListening,
+                    None => Status::Listening,
+                };
+                self.stage.show(status);
                 if command {
                     self.stage.command_started();
                 }
             }
-            Err(problem) => self.report(&problem),
+            Err(problem) => {
+                self.reply = None;
+                self.report(&problem);
+            }
         }
+    }
+
+    /// Drops the recording, and shows again what was up before it.
+    fn cancel_recording(&mut self) {
+        self.recording = false;
+        self.command = false;
+        self.command_audio.clear();
+        self.stage.close();
+        self.rest();
+        self.pump_ask();
+    }
+
+    /// Folds the reply card into one compact line once it has been up long enough, unless the
+    /// user is recording an answer or a question covers it.
+    fn collapse_reply(&mut self) {
+        if self.recording || self.question.is_some() {
+            return;
+        }
+        let Some(reply) = self.reply.as_mut() else {
+            return;
+        };
+        if reply.collapsed || reply.listening {
+            return;
+        }
+        reply.collapsed = true;
+        let status = Status::Reply(reply.clone());
+        self.stage.show(status);
+    }
+
+    /// Shows the reply that is still up, or nothing.
+    fn rest(&mut self) {
+        let status = match self.reply.as_mut() {
+            Some(reply) => {
+                reply.listening = false;
+                Status::Reply(reply.clone())
+            }
+            None => Status::Idle,
+        };
+        self.stage.show(status);
+    }
+
+    /// Starts recording a spoken answer to the question on screen.
+    fn start_answer(&mut self) {
+        let id = self.id + 1;
+        match self.stage.open_answer(id) {
+            Ok(()) => {
+                self.id = id;
+                self.recording = true;
+                self.answering = true;
+                self.command = false;
+                self.length = 0;
+                self.heard = false;
+                self.command_audio.clear();
+                self.set_phase(AskPhase::Listening);
+            }
+            Err(problem) => {
+                // Nothing can be heard: dismiss the question so its asker is not left waiting.
+                self.resolve_ask(Answer::Cancelled);
+                self.report(&problem);
+            }
+        }
+    }
+
+    /// Esc while recording a spoken answer: close the microphone, keep the question up.
+    fn cancel_answer(&mut self) {
+        self.recording = false;
+        self.answering = false;
+        self.stage.close();
+        self.set_phase(AskPhase::Idle);
+    }
+
+    /// A key from the question capsule or the reply card.
+    fn answer_key(&mut self, key: AnswerKey) {
+        if self.recording {
+            if self.answering && key == AnswerKey::Escape {
+                self.cancel_answer();
+            } else if self.reply.is_some() && key == AnswerKey::Escape {
+                self.cancel_recording();
+            }
+            return;
+        }
+        let Some(view) = self.question.as_ref() else {
+            if key == AnswerKey::Escape && self.reply.take().is_some() {
+                self.stage.show(Status::Idle);
+            }
+            return;
+        };
+        let options = view.ask.options.clone();
+        let selected = view.selected.min(options.len().saturating_sub(1));
+        match key {
+            AnswerKey::Digit(n) => {
+                let n = n as usize;
+                if (1..=options.len()).contains(&n) {
+                    let label = options[n - 1].clone();
+                    self.resolve_ask(Answer::Choice { index: n, label });
+                }
+            }
+            AnswerKey::Up if !options.is_empty() => {
+                if let Some(view) = self.question.as_mut() {
+                    view.selected = (selected + options.len() - 1) % options.len();
+                }
+                self.set_phase(AskPhase::Idle);
+            }
+            AnswerKey::Down if !options.is_empty() => {
+                if let Some(view) = self.question.as_mut() {
+                    view.selected = (selected + 1) % options.len();
+                }
+                self.set_phase(AskPhase::Idle);
+            }
+            AnswerKey::Enter if !options.is_empty() => {
+                let label = options[selected].clone();
+                self.resolve_ask(Answer::Choice {
+                    index: selected + 1,
+                    label,
+                });
+            }
+            AnswerKey::Escape => self.resolve_ask(Answer::Cancelled),
+            _ => {}
+        }
+    }
+
+    /// Answers the question on screen, shows the next one or restores what was showing.
+    fn resolve_ask(&mut self, answer: Answer) {
+        let Some(view) = self.question.take() else {
+            return;
+        };
+        self.answering = false;
+        self.stage.answer(view.ask.id, answer);
+        self.after_question();
+    }
+
+    /// Updates the question on screen and shows its new phase.
+    fn set_phase(&mut self, phase: AskPhase) {
+        let Some(view) = self.question.as_mut() else {
+            return;
+        };
+        view.phase = phase;
+        let status = Status::Question(view.clone());
+        self.stage.show(status);
+    }
+
+    /// Shows the oldest waiting question when nothing else owns the capsule.
+    fn pump_ask(&mut self) {
+        if self.question.is_some() || self.recording || !self.pending.is_empty() {
+            return;
+        }
+        let Some(ask) = self.asks.pop_front() else {
+            return;
+        };
+        self.question = Some(QuestionView {
+            ask,
+            selected: 0,
+            phase: AskPhase::Idle,
+        });
+        self.deferred = None;
+        self.set_phase(AskPhase::Idle);
+    }
+
+    /// Puts the capsule back on what it showed before a question came up.
+    fn after_question(&mut self) {
+        if self.question.is_some() || self.recording {
+            return;
+        }
+        if !self.pending.is_empty() && !self.asks.is_empty() {
+            // Let the plain transcript land first; its Done pumps the queue.
+            return;
+        }
+        if !self.asks.is_empty() {
+            self.pump_ask();
+            return;
+        }
+        if let Some(status) = self.deferred.take() {
+            self.stage.show(status);
+            return;
+        }
+        if self.command_id.is_some() && self.run.is_some() {
+            let progress = self.progress.clone().unwrap_or_else(|| "Working…".into());
+            self.stage.show(Status::Progress(progress));
+            return;
+        }
+        self.rest();
+    }
+
+    /// Dismisses the question owned by a director and drops any others it queued, without
+    /// touching questions from child sessions.
+    fn cancel_owned(&mut self) {
+        self.asks.retain(|ask| ask.owner.is_none());
+        if let Some(view) = self
+            .question
+            .as_ref()
+            .filter(|view| view.ask.owner.is_some())
+        {
+            let id = view.ask.id;
+            self.question = None;
+            self.answering = false;
+            self.stage.answer(id, Answer::Cancelled);
+        }
+    }
+
+    /// Shows `status` on the capsule, or holds it while a question is on screen.
+    fn present(&mut self, status: Status) {
+        if let Status::Progress(text) = &status {
+            self.progress = Some(text.clone());
+        }
+        if self.question.is_some() {
+            if !matches!(status, Status::Progress(_)) {
+                self.deferred = Some(status);
+            }
+            return;
+        }
+        self.stage.show(status);
     }
 
     /// Sends a plain chunk to be transcribed if it holds speech, leaving the pill as it is.
@@ -310,6 +676,22 @@ impl<S: Stage> Session<S> {
     }
 
     fn finish(&mut self, at: Instant, copy: bool) {
+        if self.answering {
+            self.answering = false;
+            self.recording = false;
+            let samples = self.stage.close();
+            if self.question.is_some() {
+                if samples.len() >= TAP && has_speech(&samples) {
+                    self.set_phase(AskPhase::Writing);
+                    self.stage.transcribe(self.id, samples, at, Task::Answer);
+                } else {
+                    self.set_phase(AskPhase::Idle);
+                }
+            } else {
+                self.pump_ask();
+            }
+            return;
+        }
         self.recording = false;
         let command = self.command && !copy;
         self.command = false;
@@ -319,6 +701,14 @@ impl<S: Stage> Session<S> {
             let mut whole = std::mem::take(&mut self.command_audio);
             whole.extend_from_slice(&samples);
             samples = whole;
+        }
+        if self.reply.is_some() {
+            if samples.len() < TAP || !has_speech(&samples) {
+                self.rest();
+                self.pump_ask();
+                return;
+            }
+            self.reply = None;
         }
         if command {
             if samples.len() < TAP {
@@ -330,6 +720,7 @@ impl<S: Stage> Session<S> {
                 self.stage.show(Status::Progress("Transcribing…".into()));
                 self.stage.transcribe(self.id, samples, at, Task::Command);
             }
+            self.pump_ask();
             return;
         }
         self.length += samples.len();
@@ -348,11 +739,12 @@ impl<S: Stage> Session<S> {
             // Chunks taken during the hold are still being written: keep the pill for them.
             self.stage.show(Status::Writing);
         }
+        self.pump_ask();
     }
 
     /// A plain transcript landed, with the last held one's `Done` now delivered.
     fn plain_done(&mut self, result: Result<(), Problem>, copied: bool) {
-        if matches!(self.run, Some(CommandRun::Running(id)) if id == self.id) {
+        if matches!(self.run, Some(CommandRun::Running(id)) if Some(id) == self.command_id) {
             // The command for this recording is still under way: keep the pill for it, but keep
             // any failure or clipboard notice until the command lands.
             if let Some(notice) = plain_notice(result, copied) {
@@ -360,7 +752,7 @@ impl<S: Stage> Session<S> {
             }
             return;
         }
-        if matches!(self.run, Some(CommandRun::Landed(id, _)) if id == self.id) {
+        if matches!(self.run, Some(CommandRun::Landed(id, _)) if Some(id) == self.command_id) {
             if let Some(notice) = plain_notice(result, copied) {
                 self.plain_notice = Some(notice);
             }
@@ -374,55 +766,73 @@ impl<S: Stage> Session<S> {
             Ok(()) => self.show_plain_ok(copied),
             Err(problem) => self.report(&problem),
         }
+        self.pump_ask();
     }
 
     fn show_plain_ok(&mut self, copied: bool) {
-        if copied {
-            self.stage.show(Status::Message {
+        let status = if copied {
+            Status::Message {
                 text: "Copied to clipboard".into(),
                 beep: false,
-            });
+            }
         } else {
-            self.stage.show(Status::Done);
-        }
+            Status::Done
+        };
+        self.present(status);
     }
 
     fn finish_command(&mut self, outcome: Result<Finished, Problem>, notice: Option<PlainNotice>) {
+        self.command_id = None;
+        self.progress = None;
+        if let Ok(Finished::Reply(mut text)) = outcome {
+            if let Some((notice, _)) = notice.map(notice_text) {
+                text = format!("{text}\n\n{notice}");
+            }
+            let reply = ReplyView {
+                text,
+                listening: false,
+                collapsed: false,
+            };
+            self.reply = Some(reply.clone());
+            self.present(Status::Reply(reply));
+            self.pump_ask();
+            return;
+        }
         let command_notice = match outcome {
-            Ok(Finished::Pasted(Some(note))) => Some((note, false)),
-            Ok(_) => None,
+            Ok(Finished::Nothing(note)) => Some((note, false)),
+            Ok(Finished::Acted | Finished::Reply(_)) => None,
             Err(problem) => Some(problem_text(&problem)),
         };
         let plain = notice.map(notice_text);
-        match (command_notice, plain) {
+        let status = match (command_notice, plain) {
             (Some((first, first_beep)), Some((second, second_beep))) if first == second => {
-                self.stage.show(Status::Message {
+                Status::Message {
                     text: first,
                     beep: first_beep || second_beep,
-                });
+                }
             }
-            (Some((first, first_beep)), Some((second, second_beep))) => {
-                self.stage.show(Status::Message {
-                    text: format!("{first} · {second}"),
-                    beep: first_beep || second_beep,
-                });
-            }
+            (Some((first, first_beep)), Some((second, second_beep))) => Status::Message {
+                text: format!("{first} · {second}"),
+                beep: first_beep || second_beep,
+            },
             (Some((text, beep)), None) | (None, Some((text, beep))) => {
-                self.stage.show(Status::Message { text, beep });
+                Status::Message { text, beep }
             }
-            (None, None) => self.stage.show(Status::Done),
-        }
+            (None, None) => Status::Done,
+        };
+        self.present(status);
+        self.pump_ask();
     }
 
-    /// Whether status for recording `id` should still show: nothing newer is recording or
-    /// waiting to be typed.
+    /// Whether status for the command recorded as `id` should still show: it is the running
+    /// command, nothing is recording and no plain transcript is still waiting to be typed.
     fn current(&self, id: u64) -> bool {
-        id == self.id && !self.recording && self.pending.is_empty()
+        self.command_id == Some(id) && !self.recording && self.pending.is_empty()
     }
 
     fn report(&mut self, problem: &Problem) {
         let (text, beep) = problem_text(problem);
-        self.stage.show(Status::Message { text, beep });
+        self.present(Status::Message { text, beep });
     }
 }
 
@@ -444,6 +854,11 @@ mod tests {
         tasks: Vec<Task>,
         classified: Vec<String>,
         warmed: usize,
+        /// Answers handed back, as (question id, answer).
+        answers: Vec<(u64, Answer)>,
+        reports: Vec<String>,
+        /// Microphones opened for a spoken answer.
+        answer_opens: usize,
         shown: Vec<Status>,
     }
 
@@ -472,11 +887,28 @@ mod tests {
             self.copies.push(task == Task::Copy);
             self.tasks.push(task);
         }
-        fn classify(&mut self, _: u64, text: String, _: Option<i32>, _: Instant) {
+        fn classify(&mut self, _: u64, text: String, _: Instant) {
             self.classified.push(text);
         }
         fn command_started(&mut self) {
             self.warmed += 1;
+        }
+        fn open_answer(&mut self, _: u64) -> Result<(), Problem> {
+            assert!(!self.open);
+            match self.refuse.take() {
+                Some(problem) => Err(problem),
+                None => {
+                    self.open = true;
+                    self.answer_opens += 1;
+                    Ok(())
+                }
+            }
+        }
+        fn answer(&mut self, ask_id: u64, answer: Answer) {
+            self.answers.push((ask_id, answer));
+        }
+        fn report(&mut self, text: String) {
+            self.reports.push(text);
         }
         fn show(&mut self, status: Status) {
             self.shown.push(status);
@@ -730,12 +1162,12 @@ mod tests {
         s.on(command_text(1, "open slack"));
         s.on(Event::CommandDone {
             id: 1,
-            outcome: Ok(Finished::Pasted(Some("Roost key missing, pasted".into()))),
+            outcome: Ok(Finished::Nothing("Roost key missing".into())),
         });
         assert_eq!(
             s.stage.shown.last(),
             Some(&Status::Message {
-                text: "Roost key missing, pasted".into(),
+                text: "Roost key missing".into(),
                 beep: false,
             })
         );
@@ -754,7 +1186,6 @@ mod tests {
         Event::CommandText {
             id,
             text: text.into(),
-            target: Some(7),
             released: Instant::now(),
         }
     }
@@ -824,14 +1255,14 @@ mod tests {
         s.on(key(Command::Finish));
         s.on(Event::CommandDone {
             id: 2,
-            outcome: Ok(Finished::Pasted(Some("Roost key missing, pasted".into()))),
+            outcome: Ok(Finished::Nothing("Roost key missing".into())),
         });
         let problem = Problem::SecureInput;
         s.on(Event::Done(Err(problem.clone())));
         assert_eq!(
             s.stage.shown.last(),
             Some(&Status::Message {
-                text: format!("Roost key missing, pasted · {}", problem.message()),
+                text: format!("Roost key missing · {}", problem.message()),
                 beep: true,
             })
         );
@@ -872,12 +1303,12 @@ mod tests {
         s.on(key(Command::Finish));
         s.on(Event::CommandDone {
             id: 2,
-            outcome: Ok(Finished::Pasted(Some("Roost key missing, pasted".into()))),
+            outcome: Ok(Finished::Nothing("Roost key missing".into())),
         });
         assert!(
             !matches!(
                 s.stage.shown.last(),
-                Some(Status::Message { text, .. }) if text == "Roost key missing, pasted"
+                Some(Status::Message { text, .. }) if text == "Roost key missing"
             ),
             "the command outcome waits for the older plain transcript"
         );
@@ -885,7 +1316,7 @@ mod tests {
         assert_eq!(
             s.stage.shown.last(),
             Some(&Status::Message {
-                text: "Roost key missing, pasted".into(),
+                text: "Roost key missing".into(),
                 beep: false
             })
         );
@@ -927,14 +1358,16 @@ mod tests {
 
     #[test]
     fn shift_pressed_during_plain_dictation_upgrades_it_to_a_command() {
-        let mut s = session(0.1, SAMPLE_RATE);
-        s.on(key(Command::Start));
-        assert_eq!(s.stage.shown, [Status::Listening]);
-        s.on(key(Command::Upgrade));
-        assert_eq!(s.stage.shown, [Status::Listening, Status::CommandListening]);
-        assert_eq!(s.stage.warmed, 1);
-        s.on(key(Command::Finish));
-        assert_eq!(s.stage.tasks, [Task::Command]);
+        for upgrade in [Command::Upgrade, Command::StartVoice] {
+            let mut s = session(0.1, SAMPLE_RATE);
+            s.on(key(Command::Start));
+            assert_eq!(s.stage.shown, [Status::Listening]);
+            s.on(key(upgrade));
+            assert_eq!(s.stage.shown, [Status::Listening, Status::CommandListening]);
+            assert_eq!(s.stage.warmed, 1);
+            s.on(key(Command::Finish));
+            assert_eq!(s.stage.tasks, [Task::Command]);
+        }
     }
 
     #[test]
@@ -955,32 +1388,39 @@ mod tests {
     }
 
     #[test]
-    fn a_command_with_no_action_lands_as_a_paste() {
+    fn a_command_with_no_action_shows_a_note_and_types_nothing() {
         let mut s = session(0.1, SAMPLE_RATE);
         s.on(key(Command::StartVoice));
         s.on(key(Command::Finish));
         s.on(command_text(1, "hello there"));
         s.on(Event::CommandDone {
             id: 1,
-            outcome: Ok(Finished::Pasted(None)),
+            outcome: Ok(Finished::Nothing("No action taken".into())),
         });
-        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Message {
+                text: "No action taken".into(),
+                beep: false,
+            })
+        );
+        assert_eq!(s.stage.tasks, [Task::Command]);
     }
 
     #[test]
-    fn a_command_fallback_note_is_shown_without_a_beep() {
+    fn a_command_note_is_shown_without_a_beep() {
         let mut s = session(0.1, SAMPLE_RATE);
         s.on(key(Command::StartVoice));
         s.on(key(Command::Finish));
         s.on(command_text(1, "search rust"));
         s.on(Event::CommandDone {
             id: 1,
-            outcome: Ok(Finished::Pasted(Some("Roost key missing, pasted".into()))),
+            outcome: Ok(Finished::Nothing("Roost key missing".into())),
         });
         assert_eq!(
             s.stage.shown.last(),
             Some(&Status::Message {
-                text: "Roost key missing, pasted".into(),
+                text: "Roost key missing".into(),
                 beep: false
             })
         );
@@ -1047,5 +1487,455 @@ mod tests {
         );
         s.on(command_text(1, "open obsidian"));
         assert_eq!(s.stage.classified, ["open obsidian"]);
+    }
+
+    fn ask(id: u64, question: &str, options: &[&str], owner: Option<u64>) -> Ask {
+        Ask {
+            id,
+            source: "Claude".into(),
+            question: question.into(),
+            options: options.iter().map(|o| (*o).into()).collect(),
+            allow_free_text: true,
+            owner,
+        }
+    }
+
+    fn on_screen(ask: Ask) -> Status {
+        Status::Question(QuestionView {
+            ask,
+            selected: 0,
+            phase: AskPhase::Idle,
+        })
+    }
+
+    #[test]
+    fn a_question_shows_and_a_number_key_answers_it() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let q = ask(7, "Which browser?", &["Safari", "Zen"], None);
+        s.on(Event::Ask(q.clone()));
+        assert_eq!(s.stage.shown.last(), Some(&on_screen(q)));
+        s.on(key(Command::Answer(AnswerKey::Digit(2))));
+        assert_eq!(
+            s.stage.answers,
+            [(
+                7,
+                Answer::Choice {
+                    index: 2,
+                    label: "Zen".into()
+                }
+            )]
+        );
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+    }
+
+    #[test]
+    fn arrows_move_the_highlight_and_enter_picks_it() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let q = ask(3, "Which?", &["one", "two", "three"], None);
+        s.on(Event::Ask(q.clone()));
+        s.on(key(Command::Answer(AnswerKey::Down)));
+        s.on(key(Command::Answer(AnswerKey::Down)));
+        s.on(key(Command::Answer(AnswerKey::Up)));
+        let expected = Status::Question(QuestionView {
+            ask: q,
+            selected: 1,
+            phase: AskPhase::Idle,
+        });
+        assert_eq!(s.stage.shown.last(), Some(&expected));
+        s.on(key(Command::Answer(AnswerKey::Enter)));
+        assert_eq!(
+            s.stage.answers,
+            [(
+                3,
+                Answer::Choice {
+                    index: 2,
+                    label: "two".into()
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn a_number_past_the_options_is_ignored_and_esc_dismisses() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(Event::Ask(ask(5, "Pick", &["a", "b"], None)));
+        s.on(key(Command::Answer(AnswerKey::Digit(4))));
+        assert!(s.stage.answers.is_empty());
+        s.on(key(Command::Answer(AnswerKey::Escape)));
+        assert_eq!(s.stage.answers, [(5, Answer::Cancelled)]);
+    }
+
+    #[test]
+    fn a_voice_answer_is_transcribed_and_returned_as_text() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let q = ask(4, "Which profile?", &["Work", "Personal"], None);
+        s.on(Event::Ask(q.clone()));
+        // Right Option records an answer instead of dictating.
+        s.on(key(Command::Start));
+        assert_eq!(s.stage.answer_opens, 1);
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Question(QuestionView {
+                ask: q.clone(),
+                selected: 0,
+                phase: AskPhase::Listening,
+            }))
+        );
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.tasks, [Task::Answer]);
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Question(QuestionView {
+                ask: q,
+                selected: 0,
+                phase: AskPhase::Writing,
+            }))
+        );
+        s.on(Event::AnswerText {
+            id: 1,
+            result: Ok("the work one".into()),
+        });
+        assert_eq!(
+            s.stage.answers,
+            [(
+                4,
+                Answer::Text {
+                    text: "the work one".into()
+                }
+            )]
+        );
+        assert_eq!(
+            s.stage.copies,
+            [false],
+            "an answer is never typed as plain text"
+        );
+    }
+
+    #[test]
+    fn a_silent_voice_answer_leaves_the_question_up() {
+        let mut s = session(0.001, SAMPLE_RATE);
+        s.on(Event::Ask(ask(4, "Which?", &[], None)));
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        assert!(s.stage.tasks.is_empty());
+        assert!(s.stage.answers.is_empty());
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&on_screen(ask(4, "Which?", &[], None)))
+        );
+    }
+
+    #[test]
+    fn esc_while_recording_an_answer_keeps_the_question() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(Event::Ask(ask(4, "Which?", &["A", "B"], None)));
+        s.on(key(Command::Start));
+        s.on(key(Command::Answer(AnswerKey::Escape)));
+        assert!(!s.stage.open);
+        assert!(s.stage.tasks.is_empty());
+        assert!(s.stage.answers.is_empty());
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&on_screen(ask(4, "Which?", &["A", "B"], None)))
+        );
+    }
+
+    #[test]
+    fn the_running_command_status_returns_after_a_question_is_answered() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(command_text(1, "open safari full screen"));
+        s.on(Event::Progress {
+            id: 1,
+            text: "Opening Safari…".into(),
+        });
+        let q = ask(8, "Which window?", &["New", "Current"], Some(1));
+        s.on(Event::Ask(q.clone()));
+        assert_eq!(s.stage.shown.last(), Some(&on_screen(q)));
+        s.on(key(Command::Answer(AnswerKey::Digit(1))));
+        assert_eq!(
+            s.stage.answers,
+            [(
+                8,
+                Answer::Choice {
+                    index: 1,
+                    label: "New".into()
+                }
+            )]
+        );
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Progress("Opening Safari…".into()))
+        );
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Acted),
+        });
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+    }
+
+    #[test]
+    fn a_question_from_a_finished_director_is_cancelled() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(command_text(1, "open safari"));
+        s.on(Event::Ask(ask(9, "Sure?", &["Yes", "No"], Some(1))));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Acted),
+        });
+        assert_eq!(s.stage.answers, [(9, Answer::Cancelled)]);
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+    }
+
+    #[test]
+    fn a_new_command_dismisses_its_director_questions_but_not_a_child_s() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(command_text(1, "open safari"));
+        s.on(Event::Ask(ask(10, "Own question?", &["Yes"], Some(1))));
+        s.on(Event::Ask(ask(11, "Child question?", &["Yes"], None)));
+        s.on(Event::Ask(ask(12, "Second own?", &["Yes"], Some(1))));
+        // The new recording cancels the director's question on screen and its queued ones.
+        s.on(key(Command::StartVoice));
+        assert_eq!(s.stage.answers, [(10, Answer::Cancelled)]);
+        assert_eq!(s.stage.shown.last(), Some(&Status::CommandListening));
+        s.on(key(Command::Cancel));
+        // The child's question is still waiting and shows once nothing is recording.
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&on_screen(ask(11, "Child question?", &["Yes"], None)))
+        );
+    }
+
+    #[test]
+    fn a_stale_director_question_is_cancelled_without_showing() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let before = s.stage.shown.len();
+        s.on(Event::Ask(ask(13, "Old?", &["Yes"], Some(99))));
+        assert_eq!(s.stage.answers, [(13, Answer::Cancelled)]);
+        assert_eq!(s.stage.shown.len(), before);
+    }
+
+    #[test]
+    fn a_report_shows_at_once_and_leaves_the_pill_alone() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(Event::Report("Opened Safari".into()));
+        s.on(Event::Ask(ask(1, "Which?", &["a", "b"], None)));
+        let shown = s.stage.shown.len();
+        s.on(Event::Report("Started Claude in earshot".into()));
+        assert_eq!(
+            s.stage.reports,
+            ["Opened Safari", "Started Claude in earshot"]
+        );
+        assert_eq!(s.stage.shown.len(), shown);
+        assert!(s.stage.answers.is_empty());
+    }
+
+    #[test]
+    fn questions_show_one_at_a_time_in_order() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let first = ask(1, "First?", &["A"], None);
+        let second = ask(2, "Second?", &["B"], None);
+        s.on(Event::Ask(first.clone()));
+        s.on(Event::Ask(second.clone()));
+        assert_eq!(s.stage.shown.last(), Some(&on_screen(first)));
+        s.on(key(Command::Answer(AnswerKey::Digit(1))));
+        assert_eq!(s.stage.shown.last(), Some(&on_screen(second)));
+        s.on(key(Command::Answer(AnswerKey::Digit(1))));
+        assert_eq!(
+            s.stage.answers,
+            [
+                (
+                    1,
+                    Answer::Choice {
+                        index: 1,
+                        label: "A".into()
+                    }
+                ),
+                (
+                    2,
+                    Answer::Choice {
+                        index: 1,
+                        label: "B".into()
+                    }
+                )
+            ]
+        );
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+    }
+
+    #[test]
+    fn a_question_waits_for_a_plain_transcript_to_land() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Start));
+        let q = ask(6, "Which?", &["A", "B"], None);
+        s.on(Event::Ask(q.clone()));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Listening));
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Writing));
+        s.on(Event::Done(Ok(())));
+        assert_eq!(s.stage.shown.last(), Some(&on_screen(q)));
+    }
+
+    #[test]
+    fn a_child_question_holds_until_answered_while_the_director_finishes() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(command_text(1, "start claude in earshot"));
+        let q = ask(14, "Which file?", &["A", "B"], None);
+        s.on(Event::Ask(q.clone()));
+        assert_eq!(s.stage.shown.last(), Some(&on_screen(q.clone())));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Acted),
+        });
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&on_screen(q)),
+            "the director finishing does not hide the child's question"
+        );
+        s.on(key(Command::Answer(AnswerKey::Digit(2))));
+        assert_eq!(
+            s.stage.answers,
+            [(
+                14,
+                Answer::Choice {
+                    index: 2,
+                    label: "B".into()
+                }
+            )]
+        );
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+    }
+
+    /// A session whose director has just replied to its first command.
+    fn replied() -> Session<Fake> {
+        let mut s = session(0.5, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(command_text(1, "what do you think"));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Reply("Two ways.".into())),
+        });
+        assert_eq!(s.stage.shown.last(), Some(&reply(false)));
+        s
+    }
+
+    fn reply(listening: bool) -> Status {
+        Status::Reply(ReplyView {
+            text: "Two ways.".into(),
+            listening,
+            collapsed: false,
+        })
+    }
+
+    fn reply_collapsed(listening: bool) -> Status {
+        Status::Reply(ReplyView {
+            text: "Two ways.".into(),
+            listening,
+            collapsed: true,
+        })
+    }
+
+    #[test]
+    fn right_option_answers_a_reply_with_the_next_command() {
+        let mut s = replied();
+        s.on(key(Command::Start));
+        assert_eq!(s.stage.shown.last(), Some(&reply(true)));
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.tasks.last(), Some(&Task::Command));
+        s.on(command_text(2, "the first"));
+        assert_eq!(s.stage.classified.last().unwrap(), "the first");
+        s.on(Event::CommandDone {
+            id: 2,
+            outcome: Ok(Finished::Acted),
+        });
+        // The card is gone, so the key dictates again.
+        s.on(key(Command::Start));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Listening));
+    }
+
+    #[test]
+    fn right_shift_answers_a_reply_too() {
+        let mut s = replied();
+        s.on(key(Command::StartVoice));
+        assert_eq!(s.stage.shown.last(), Some(&reply(true)));
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.tasks.last(), Some(&Task::Command));
+    }
+
+    #[test]
+    fn a_reply_stays_until_esc() {
+        let mut s = replied();
+        s.stage.sound = vec![0.0; SAMPLE_RATE];
+        // Silence, a cancelled hold and Esc during one leave it up.
+        s.on(key(Command::Start));
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.shown.last(), Some(&reply(false)));
+        for cancel in [Command::Cancel, Command::Answer(AnswerKey::Escape)] {
+            s.on(key(Command::Start));
+            s.on(key(cancel));
+            assert_eq!(s.stage.shown.last(), Some(&reply(false)));
+            assert!(!s.stage.open);
+        }
+        s.on(key(Command::Answer(AnswerKey::Escape)));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+        s.on(key(Command::Start));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Listening));
+    }
+
+    #[test]
+    fn a_question_goes_on_top_of_a_reply() {
+        let mut s = replied();
+        s.on(Event::Ask(ask(7, "Which?", &["A", "B"], None)));
+        assert!(matches!(s.stage.shown.last(), Some(Status::Question(_))));
+        s.on(key(Command::Answer(AnswerKey::Digit(1))));
+        assert_eq!(s.stage.shown.last(), Some(&reply(false)));
+    }
+
+    #[test]
+    fn a_reply_folds_to_a_line_once_it_has_been_up_long_enough() {
+        let mut s = replied();
+        s.on(Event::ReplyExpired);
+        assert_eq!(s.stage.shown.last(), Some(&reply_collapsed(false)));
+        // A second expiry changes nothing.
+        s.on(Event::ReplyExpired);
+        assert_eq!(s.stage.shown.last(), Some(&reply_collapsed(false)));
+        // The compact card is still closed by Esc.
+        s.on(key(Command::Answer(AnswerKey::Escape)));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+    }
+
+    #[test]
+    fn a_reply_does_not_fold_while_being_answered_or_covered() {
+        let mut s = replied();
+        s.on(key(Command::Start));
+        assert_eq!(s.stage.shown.last(), Some(&reply(true)));
+        s.on(Event::ReplyExpired);
+        assert_eq!(s.stage.shown.last(), Some(&reply(true)));
+        s.on(key(Command::Cancel));
+        assert_eq!(s.stage.shown.last(), Some(&reply(false)));
+        s.on(Event::Ask(ask(7, "Which?", &["A", "B"], None)));
+        s.on(Event::ReplyExpired);
+        assert!(matches!(s.stage.shown.last(), Some(Status::Question(_))));
+        s.on(key(Command::Answer(AnswerKey::Escape)));
+        // The question goes away; the reply is back at full size to be shown again.
+        assert_eq!(s.stage.shown.last(), Some(&reply(false)));
+    }
+
+    #[test]
+    fn the_next_command_keeps_a_folded_reply_compact() {
+        let mut s = replied();
+        s.on(Event::ReplyExpired);
+        s.on(key(Command::Start));
+        assert_eq!(s.stage.shown.last(), Some(&reply_collapsed(true)));
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.tasks.last(), Some(&Task::Command));
     }
 }

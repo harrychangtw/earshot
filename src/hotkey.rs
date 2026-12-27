@@ -43,6 +43,17 @@ pub enum Chord {
     Other,
 }
 
+/// A key picked on the question capsule, swallowed from the focused app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnswerKey {
+    /// A number key 1 to 9, picking that option.
+    Digit(u8),
+    Up,
+    Down,
+    Enter,
+    Escape,
+}
+
 /// What the recorder should do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -56,6 +67,8 @@ pub enum Command {
     /// Another key or a click while talking: stop, but keep what was said.
     Interrupt,
     Cancel,
+    /// A key for the question capsule.
+    Answer(AnswerKey),
 }
 
 /// The answer to one key event.
@@ -99,13 +112,15 @@ impl Hotkey {
         self.esc_hidden = false;
         let mut command = None;
         match self.recording {
-            Some(Kind::Plain) if !ro_held => {
-                self.recording = None;
-                command = Some(Command::Finish);
-            }
+            // Right Shift wins over a released right Option: a held Shift always makes the
+            // recording a command, never a plain insertion.
             Some(Kind::Plain) if shift_held => {
                 self.recording = Some(Kind::Command);
                 command = Some(Command::Upgrade);
+            }
+            Some(Kind::Plain) if !ro_held => {
+                self.recording = None;
+                command = Some(Command::Finish);
             }
             Some(Kind::Command) if !shift_held => {
                 self.recording = None;
@@ -129,6 +144,11 @@ impl Hotkey {
     }
 
     pub fn feed(&mut self, input: Input) -> Verdict {
+        // With neither key down there is no hold left to be a modifier: drop any stale flag so
+        // the next right Shift press starts a command instead of being ignored.
+        if !self.ro && !self.shift {
+            self.modifier = false;
+        }
         match input {
             // With another modifier it is a shortcut, not talking.
             Input::TalkDown {
@@ -136,6 +156,8 @@ impl Hotkey {
             } => {
                 self.ro = true;
                 self.ro_hidden = false;
+                self.shift = false;
+                self.shift_hidden = false;
                 self.modifier = false;
                 Verdict::default()
             }
@@ -148,6 +170,8 @@ impl Hotkey {
                 }
                 self.ro = true;
                 self.ro_hidden = true;
+                self.shift = false;
+                self.shift_hidden = false;
                 self.modifier = false;
                 self.recording = Some(Kind::Plain);
                 Verdict {
@@ -166,6 +190,21 @@ impl Hotkey {
                     }
                     return Verdict {
                         command: None,
+                        swallow: true,
+                    };
+                }
+                if self.recording == Some(Kind::Plain) {
+                    // Right Shift is held during plain dictation: never fall back to an
+                    // insertion, whichever right Option event arrives next.
+                    if !self.ro {
+                        self.ro = true;
+                        self.ro_hidden = true;
+                    }
+                    self.shift = true;
+                    self.modifier = false;
+                    self.recording = Some(Kind::Command);
+                    return Verdict {
+                        command: Some(Command::Upgrade),
                         swallow: true,
                     };
                 }
@@ -203,20 +242,22 @@ impl Hotkey {
                 Verdict { command, swallow }
             }
             Input::Shift { down: true } => {
-                if self.shift {
-                    return Verdict::default();
-                }
-                self.shift = true;
                 if self.recording == Some(Kind::Plain) && self.ro {
                     // Right Option was held first: right Shift makes the hold a command. The app
                     // never saw Shift go down, so its release stays hidden too.
+                    self.shift = true;
                     self.recording = Some(Kind::Command);
                     self.shift_hidden = true;
+                    self.modifier = false;
                     return Verdict {
                         command: Some(Command::Upgrade),
                         swallow: true,
                     };
                 }
+                if self.shift {
+                    return Verdict::default();
+                }
+                self.shift = true;
                 if self.recording.is_none() && !self.modifier {
                     // Right Shift alone is the command key. The app sees Shift normally, so a
                     // quick Shift + letter still types its capital.
@@ -527,6 +568,16 @@ mod tests {
     }
 
     #[test]
+    fn a_shifted_right_option_during_plain_dictation_upgrades_it() {
+        // Even if a right Option press arrives with right Shift already held while a plain
+        // hold is under way, the recording becomes a command and never a plain insertion.
+        let mut hotkey = Hotkey::default();
+        assert_eq!(hotkey.feed(DOWN).command, Some(Command::Start));
+        assert_eq!(hotkey.feed(CHORD_SHIFT).command, Some(Command::Upgrade));
+        assert_eq!(hotkey.feed(Input::TalkUp).command, Some(Command::Finish));
+    }
+
+    #[test]
     fn a_third_key_in_a_command_interrupts_and_releases_pass() {
         assert_eq!(
             run(&[
@@ -625,6 +676,35 @@ mod tests {
         hotkey.feed(DOWN);
         assert_eq!(hotkey.resync(true, true), Some(Command::Upgrade));
         assert_eq!(hotkey.resync(true, false), Some(Command::Finish));
+        // Right Option's release was missed while right Shift is held: still a command, not an
+        // insertion.
+        let mut hotkey = Hotkey::default();
+        hotkey.feed(DOWN);
+        assert_eq!(hotkey.resync(false, true), Some(Command::Upgrade));
+        assert_eq!(hotkey.resync(false, false), Some(Command::Finish));
+    }
+
+    #[test]
+    fn right_shift_still_upgrades_after_a_missed_shift_release() {
+        // A stale right Shift flag must not make the next Shift press pass through as plain.
+        let mut hotkey = Hotkey::default();
+        hotkey.feed(shift(true));
+        hotkey.feed(DOWN);
+        assert_eq!(hotkey.feed(shift(true)).command, Some(Command::Upgrade));
+        assert_eq!(hotkey.feed(Input::TalkUp).command, Some(Command::Finish));
+    }
+
+    #[test]
+    fn a_stale_modifier_flag_does_not_swallow_the_next_right_shift() {
+        // Right Shift, then Cmd+D interrupts; releasing Shift before Cmd must not leave the
+        // modifier flag set for the next right Shift press.
+        let cmd: u16 = 55;
+        let mut hotkey = Hotkey::default();
+        assert_eq!(hotkey.feed(shift(true)).command, Some(Command::StartVoice));
+        assert_eq!(hotkey.feed(down(cmd)).command, Some(Command::Interrupt));
+        assert_eq!(hotkey.feed(down(RIGHT_SHIFT)).command, None);
+        assert_eq!(hotkey.feed(Input::Up { key: cmd }).command, None);
+        assert_eq!(hotkey.feed(shift(true)).command, Some(Command::StartVoice));
     }
 
     #[test]

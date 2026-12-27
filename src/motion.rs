@@ -3,6 +3,7 @@
 //! dot that ends it. Every curve here is a pure function of elapsed seconds, so the overlay can
 //! redraw from the clock at any moment and tests can read the choreography without a window.
 
+use crate::overlay::HEIGHT;
 use crate::waveform::CAPSULE_WIDTH;
 use objc2::rc::Retained;
 use objc2_app_kit::NSColor;
@@ -22,6 +23,11 @@ const GONE: f64 = 30.0;
 
 /// The unfold from the circle to the full capsule.
 pub const ENTER: f64 = 0.18;
+/// The change from one text or card to the next.
+pub const MORPH: f64 = 0.26;
+/// The old content fades out, and the new one fades in after a short wait.
+const LEAVE: f64 = 0.12;
+const ARRIVE_AFTER: f64 = 0.06;
 /// The contraction to the processing width.
 pub const SHRINK: f64 = 0.16;
 /// The bars slide together into the dash at the centre.
@@ -82,9 +88,32 @@ fn lerp(from: f64, to: f64, t: f64) -> f64 {
     from + (to - from) * t
 }
 
-/// Capsule width, `seconds` after listening starts: a circle opening to the full capsule.
-pub fn enter_width(seconds: f64) -> f64 {
-    lerp(BLOB, FULL, ease_out(seconds / ENTER))
+/// Capsule width, `seconds` after listening starts, opening from `from` to the full capsule.
+pub fn enter_width_from(seconds: f64, from: f64) -> f64 {
+    lerp(from, FULL, ease_out(seconds / ENTER))
+}
+
+/// Capsule height, `seconds` after listening starts, from a card `from` tall down to the pill.
+pub fn enter_height_from(seconds: f64, from: f64) -> f64 {
+    lerp(from, HEIGHT, ease_out(seconds / ENTER))
+}
+
+/// A side of the capsule, `seconds` into its change from `from` to `to`: off at once, then
+/// settling gently.
+pub fn morph(seconds: f64, from: f64, to: f64) -> f64 {
+    let t = clamp01(seconds / MORPH);
+    lerp(from, to, 1.0 - (1.0 - t).powi(4))
+}
+
+/// How visible the content being replaced is.
+pub fn leaving_alpha(seconds: f64) -> f64 {
+    1.0 - ease_out(seconds / LEAVE)
+}
+
+/// How visible the new content is: fully, by the time the capsule has its size.
+pub fn arriving_alpha(seconds: f64) -> f64 {
+    let t = clamp01((seconds - ARRIVE_AFTER) / (MORPH - ARRIVE_AFTER));
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// How visible the bars are during the unfold: they fade in as the capsule opens.
@@ -146,6 +175,12 @@ pub fn exit_width_from(seconds: f64, from: f64) -> f64 {
     } else {
         lerp(BLOB, GONE, ease_in((t - hold) / VANISH))
     }
+}
+
+/// Capsule height, `seconds` into the exit from a capsule `from` tall: a card is down to the pill
+/// by the time it is a circle.
+pub fn exit_height_from(seconds: f64, from: f64) -> f64 {
+    lerp(from, HEIGHT, ease_in_out(seconds / GATHER))
 }
 
 /// How far the dash has returned to the capsule's centre, `seconds` into the exit: 0 to 1.
@@ -279,11 +314,32 @@ mod tests {
     use super::*;
     use crate::waveform::visible_opacity;
 
+    fn enter_width_from_blob(seconds: f64) -> f64 {
+        enter_width_from(seconds, BLOB)
+    }
+
+    #[test]
+    fn a_morph_starts_and_ends_at_its_sizes_and_never_overshoots() {
+        for (from, to) in [(166.0, 420.0), (420.0, 120.0)] {
+            assert_eq!(morph(0.0, from, to), from);
+            assert_eq!(morph(MORPH, from, to), to);
+            assert_eq!(morph(MORPH * 3.0, from, to), to);
+            let mut last = from;
+            for step in 1..=50 {
+                let now = morph(MORPH * step as f64 / 50.0, from, to);
+                assert!((to - now).abs() <= (to - last).abs());
+                last = now;
+            }
+        }
+        assert_eq!((leaving_alpha(0.0), leaving_alpha(MORPH)), (1.0, 0.0));
+        assert_eq!((arriving_alpha(0.0), arriving_alpha(MORPH)), (0.0, 1.0));
+    }
+
     #[test]
     fn the_widths_go_from_a_circle_to_the_full_capsule_and_back() {
         const { assert!(BLOB < PROCESSING && PROCESSING < FULL) };
-        assert_eq!(enter_width(0.0), BLOB);
-        assert_eq!(enter_width(ENTER), FULL);
+        assert_eq!(enter_width_from_blob(0.0), BLOB);
+        assert_eq!(enter_width_from_blob(ENTER), FULL);
         assert_eq!(enter_reveal(0.0), 0.0);
         assert_eq!(enter_reveal(ENTER), 1.0);
         assert_eq!(processing_width(0.0, FULL), FULL);
@@ -295,9 +351,9 @@ mod tests {
 
     #[test]
     fn the_unfold_and_contraction_move_one_way_and_are_smooth() {
-        let mut last = enter_width(0.0);
+        let mut last = enter_width_from_blob(0.0);
         for step in 1..=40 {
-            let width = enter_width(ENTER * step as f64 / 40.0);
+            let width = enter_width_from_blob(ENTER * step as f64 / 40.0);
             assert!(width + 1e-9 >= last);
             assert!(width <= FULL + 1e-9);
             last = width;

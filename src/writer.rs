@@ -99,6 +99,16 @@ impl Writer {
             Ok(raw) => text::finish(&raw, &self.replacements).ok_or(Problem::NoSpeech),
             Err(e) => Err(Problem::Failed(e)),
         };
+        if task == Task::Answer {
+            // A spoken answer to a question on the capsule: back to the session, never typed.
+            let events = self.events.clone();
+            let result = match text {
+                Ok(text) => Ok(text),
+                Err(problem) => Err(command_problem(problem)),
+            };
+            let _ = events.send(Event::AnswerText { id, result });
+            return;
+        }
         if task == Task::Command {
             let events = self.events.clone();
             match text {
@@ -108,12 +118,7 @@ impl Writer {
                         "earshot: command transcribed {} ms after release",
                         released.elapsed().as_millis()
                     );
-                    let _ = events.send(Event::CommandText {
-                        id,
-                        text,
-                        target,
-                        released,
-                    });
+                    let _ = events.send(Event::CommandText { id, text, released });
                 }
                 Err(problem) => {
                     let _ = events.send(Event::CommandDone {

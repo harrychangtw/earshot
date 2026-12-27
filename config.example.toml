@@ -7,29 +7,43 @@ vocabulary = ["tmux", "Ghostty", "worktree", "cargo clippy"]
 # 0 keeps it in memory.
 unload_after_minutes = 5
 
+# Which microphone to record from. "built-in" (the default) uses the Mac's built-in microphone
+# even when AirPods are connected. "default" follows the macOS default input. Any other value
+# matches an input device name, ignoring case: an exact name or part of one, such as "AirPods".
+input_device = "built-in"
+
 # What is still heard wrong, and what to type instead. Whole words, any case.
 [replacements]
 "ghosty" = "Ghostty"
 
 # Voice commands (hold right Shift). All keys below are optional and show the defaults.
+# A command goes to the Claude Roost director, an ongoing session in a tmux window of its own that
+# starts afresh after 30 quiet minutes. It is a full Claude Code session, with a shell, files, the web
+# and your own MCP servers. Through Earshot's own MCP server (`earshot mcp`) it can also open apps and
+# URLs, make an app full screen, run Raycast scripts, start, read and message Claude sessions, and ask
+# you questions in the capsule (keys 1-4, or hold right Option). When Pageboy is installed it also
+# gets Pageboy's Chrome tools for driving Chrome and reading web pages.
 [commands]
-# OpenAI-style base URL of the router model.
-endpoint = "https://roost-api.cerulean.works/v1"
-# Model sent in each routing request.
-model = "deepseek-v4.1-flash"
-# File holding the bearer token; read for each command and never logged.
-key_file = "~/.config/roost/key"
 # Folders scanned for Claude Roost sessions, each up to one level of nesting.
 # Worktrees (*-wt) and hidden folders are skipped.
 roots = ["~/Documents/05-dev", "~/Documents/03-cerulean"]
 # Folders scanned up to three levels deep for Raycast script commands (files with a
 # @raycast.schemaVersion and @raycast.title header). Empty means the same as roots.
 raycast_roots = []
-# How long a routing request may take, in seconds.
-timeout_seconds = 8
-# Program and arguments that start a Claude session in a new Ghostty window.
-# A task said after "in <folder>" is appended as the first message.
+# Program and arguments that start Claude: the voice director, and sessions started by it. A
+# task said after "in <folder>" is appended as the prompt. One-shot runs add
+# `--permission-mode auto -p` before it and close their pane on exit.
 claude_command = ["claude-roost"]
+# Program and arguments for Pageboy's MCP server, which gives the director Chrome and web-page
+# tools (open, menu, act, read, fetch, tabs, js and more). The tools are added only when the
+# program below is found; empty disables them. See https://github.com/harrychangtw/pageboy.
+pageboy_command = ["pageboy", "mcp"]
+# Where a Claude session starts: "tmux" (the default) puts every Claude session in one tmux
+# session as split panes, and opens a Ghostty window attached to it; "ghostty" opens a new
+# Ghostty window instead.
+claude_launcher = "tmux"
+# Name of the tmux session that holds the director and the "tmux" launcher's sessions.
+tmux_session = "claude"
 
 # Spoken alias = an indexed folder name or a path to add. Uncomment and edit.
 [commands.folders]

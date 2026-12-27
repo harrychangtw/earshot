@@ -14,30 +14,43 @@ pub struct Config {
     pub replacements: BTreeMap<String, String>,
     /// Free the model after this many idle minutes; 0 keeps it. The next press loads it again.
     pub unload_after_minutes: u64,
+    /// Microphone to record from: "built-in" (the default), "default" for the macOS default,
+    /// or a device name such as "AirPods".
+    pub input_device: String,
     /// Settings for voice commands (hold right Shift).
     pub commands: Commands,
+}
+
+/// Where a new Claude session is started.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Launcher {
+    /// One tmux session with a split pane per Claude session, shown in an attached Ghostty
+    /// window.
+    Tmux,
+    /// A new Ghostty window.
+    Ghostty,
 }
 
 /// Settings for the command router. All have defaults that work with Roost on this Mac.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Commands {
-    /// OpenAI-style base URL of the router model.
-    pub endpoint: String,
-    /// Model name sent in each routing request.
-    pub model: String,
-    /// File holding the bearer token, read for each command and never logged.
-    pub key_file: String,
     /// Folders scanned for the session launcher, each up to one level of nesting.
     pub roots: Vec<String>,
     /// Folders scanned for Raycast script commands, up to three levels deep; empty means `roots`.
     pub raycast_roots: Vec<String>,
     /// Spoken alias -> indexed folder name or path.
     pub folders: BTreeMap<String, String>,
-    /// How long a routing request may take, in seconds.
-    pub timeout_seconds: u64,
-    /// The program and arguments that start a Claude session in a new Ghostty window.
+    /// The program and arguments that start Claude, for the voice director and for sessions.
     pub claude_command: Vec<String>,
+    /// The program and arguments for Pageboy's MCP server, which gives the voice director its
+    /// Chrome and web-page tools. Empty turns them off; they are added only if it is installed.
+    pub pageboy_command: Vec<String>,
+    /// How a Claude session is started: "tmux" (the default) or "ghostty".
+    pub claude_launcher: Launcher,
+    /// Name of the tmux session the "tmux" launcher puts split panes in.
+    pub tmux_session: String,
 }
 
 impl Default for Config {
@@ -46,6 +59,7 @@ impl Default for Config {
             vocabulary: Vec::new(),
             replacements: BTreeMap::new(),
             unload_after_minutes: 5,
+            input_device: "built-in".into(),
             commands: Commands::default(),
         }
     }
@@ -54,26 +68,21 @@ impl Default for Config {
 impl Default for Commands {
     fn default() -> Self {
         Commands {
-            endpoint: "https://roost-api.cerulean.works/v1".into(),
-            model: "deepseek-v4.1-flash".into(),
-            key_file: "~/.config/roost/key".into(),
             roots: vec![
                 "~/Documents/05-dev".into(),
                 "~/Documents/03-cerulean".into(),
             ],
             raycast_roots: Vec::new(),
             folders: BTreeMap::new(),
-            timeout_seconds: 8,
             claude_command: vec!["claude-roost".into()],
+            pageboy_command: vec!["pageboy".into(), "mcp".into()],
+            claude_launcher: Launcher::Tmux,
+            tmux_session: "claude".into(),
         }
     }
 }
 
 impl Commands {
-    pub fn key_path(&self) -> PathBuf {
-        expand(&self.key_file)
-    }
-
     pub fn root_paths(&self) -> Vec<PathBuf> {
         self.roots.iter().map(|root| expand(root)).collect()
     }
@@ -84,10 +93,6 @@ impl Commands {
         } else {
             self.raycast_roots.iter().map(|root| expand(root)).collect()
         }
-    }
-
-    pub fn timeout(&self) -> Duration {
-        Duration::from_secs(self.timeout_seconds.max(1))
     }
 }
 
@@ -153,13 +158,11 @@ mod tests {
         assert_eq!(config, Config::default());
         assert_eq!(config.prompt(), None);
         assert_eq!(config.unload_after(), Some(Duration::from_secs(300)));
-        assert_eq!(
-            config.commands.endpoint,
-            "https://roost-api.cerulean.works/v1"
-        );
-        assert_eq!(config.commands.model, "deepseek-v4.1-flash");
-        assert_eq!(config.commands.timeout(), Duration::from_secs(8));
+        assert_eq!(config.input_device, "built-in");
         assert_eq!(config.commands.claude_command, ["claude-roost"]);
+        assert_eq!(config.commands.pageboy_command, ["pageboy", "mcp"]);
+        assert_eq!(config.commands.claude_launcher, Launcher::Tmux);
+        assert_eq!(config.commands.tmux_session, "claude");
         assert_eq!(config.commands.roots.len(), 2);
         assert!(config.commands.raycast_roots.is_empty());
         assert_eq!(
@@ -172,26 +175,28 @@ mod tests {
     fn reads_every_key() {
         let config = Config::parse(
             "vocabulary = [\"tmux\", \"Ghostty\"]\nunload_after_minutes = 0\n\
+             input_device = \"AirPods\"\n\
              [replacements]\nghosty = \"Ghostty\"\n",
         )
         .unwrap();
         assert_eq!(config.prompt().unwrap(), "Glossary: tmux, Ghostty.");
         assert_eq!(config.unload_after(), None);
+        assert_eq!(config.input_device, "AirPods");
         assert_eq!(config.replacements["ghosty"], "Ghostty");
     }
 
     #[test]
     fn command_settings_override_the_defaults() {
         let config = Config::parse(
-            "[commands]\nmodel = \"glm-5.4\"\ntimeout_seconds = 3\nroots = [\"/tmp/projects\"]\n\
+            "[commands]\nroots = [\"/tmp/projects\"]\n\
              raycast_roots = [\"/tmp/raycast\", \"~/scripts/raycast\"]\n\
-             claude_command = [\"/opt/bin/claude-roost\", \"--permission-mode\", \"auto\"]\n\
+             claude_command = [\"/opt/bin/claude-roost\", \"--model\", \"glm-5.4\"]\n\
+             pageboy_command = [\"/opt/bin/pageboy\", \"mcp\"]\n\
+             claude_launcher = \"ghostty\"\n\
+             tmux_session = \"work\"\n\
              [commands.folders]\n\"idea lab\" = \"idea-lab\"\n",
         )
         .unwrap();
-        assert_eq!(config.commands.model, "glm-5.4");
-        assert_eq!(config.commands.endpoint, Commands::default().endpoint);
-        assert_eq!(config.commands.timeout(), Duration::from_secs(3));
         assert_eq!(config.commands.roots, ["/tmp/projects"]);
         assert_eq!(config.commands.raycast_roots.len(), 2);
         assert_eq!(
@@ -203,6 +208,9 @@ mod tests {
         );
         assert_eq!(config.commands.folders["idea lab"], "idea-lab");
         assert_eq!(config.commands.claude_command.len(), 3);
+        assert_eq!(config.commands.pageboy_command, ["/opt/bin/pageboy", "mcp"]);
+        assert_eq!(config.commands.claude_launcher, Launcher::Ghostty);
+        assert_eq!(config.commands.tmux_session, "work");
     }
 
     #[test]
@@ -211,14 +219,9 @@ mod tests {
         assert!(Config::parse("unload_after_minutes = -1").is_err());
         assert!(Config::parse("vocabulary = \"tmux\"").is_err());
         assert!(Config::parse("[commands]\nnope = 1").is_err());
-        assert!(Config::parse("[commands]\ntimeout_seconds = 0").is_ok());
-        assert_eq!(
-            Config::parse("[commands]\ntimeout_seconds = 0")
-                .unwrap()
-                .commands
-                .timeout(),
-            Duration::from_secs(1)
-        );
+        assert!(Config::parse("[commands]\nclaude_launcher = \"tmuxy\"").is_err());
+        // The old DeepSeek router settings are gone, so a stale key is refused.
+        assert!(Config::parse("[commands]\nmodel = \"deepseek-v4.1-flash\"").is_err());
     }
 
     #[test]

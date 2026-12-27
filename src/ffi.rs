@@ -108,6 +108,27 @@ pub struct AudioQueueBuffer {
 pub const kAudioFormatLinearPCM: u32 = u32::from_be_bytes(*b"lpcm");
 pub const kAudioFormatFlagIsFloat: u32 = 1;
 pub const kAudioFormatFlagIsPacked: u32 = 8;
+pub const kAudioQueuePropertyCurrentDevice: u32 = u32::from_be_bytes(*b"aqcd");
+
+/// Core Audio's address of a property: selector, scope, element.
+#[repr(C)]
+pub struct AudioObjectPropertyAddress {
+    pub selector: u32,
+    pub scope: u32,
+    pub element: u32,
+}
+
+pub const kAudioObjectSystemObject: u32 = 1;
+pub const kAudioObjectPropertyScopeGlobal: u32 = u32::from_be_bytes(*b"glob");
+pub const kAudioObjectPropertyScopeInput: u32 = u32::from_be_bytes(*b"inpt");
+pub const kAudioObjectPropertyElementMain: u32 = 0;
+pub const kAudioObjectPropertyName: u32 = u32::from_be_bytes(*b"lnam");
+pub const kAudioHardwarePropertyDevices: u32 = u32::from_be_bytes(*b"dev#");
+pub const kAudioDevicePropertyTransportType: u32 = u32::from_be_bytes(*b"tran");
+pub const kAudioDevicePropertyDeviceUID: u32 = u32::from_be_bytes(*b"uid ");
+pub const kAudioDevicePropertyStreamConfiguration: u32 = u32::from_be_bytes(*b"slay");
+pub const kAudioDevicePropertyDeviceIsAlive: u32 = u32::from_be_bytes(*b"livn");
+pub const kAudioDeviceTransportTypeBuiltIn: u32 = u32::from_be_bytes(*b"bltn");
 
 pub type AudioQueueInputCallback = extern "C" fn(
     info: *mut c_void,
@@ -143,4 +164,29 @@ unsafe extern "C" {
     pub fn AudioQueueStart(queue: AudioQueueRef, at: *const c_void) -> i32;
     pub fn AudioQueueStop(queue: AudioQueueRef, immediate: bool) -> i32;
     pub fn AudioQueueDispose(queue: AudioQueueRef, immediate: bool) -> i32;
+    pub fn AudioQueueSetProperty(
+        queue: AudioQueueRef,
+        property: u32,
+        data: *const c_void,
+        size: u32,
+    ) -> i32;
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    pub fn AudioObjectGetPropertyDataSize(
+        object: u32,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        out_size: *mut u32,
+    ) -> i32;
+    pub fn AudioObjectGetPropertyData(
+        object: u32,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        io_size: *mut u32,
+        out_data: *mut c_void,
+    ) -> i32;
 }

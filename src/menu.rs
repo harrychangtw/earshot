@@ -1,4 +1,4 @@
-//! The menu-bar item: a microphone that fills while listening, "Start at login" and Quit, and a
+//! The menu-bar item: a microphone that fills while listening, "Show director", "Start at login" and Quit, and a
 //! dictation that could not be typed.
 
 use crate::insert::{copy_unsent, has_unsent};
@@ -48,6 +48,10 @@ define_class!(
         fn copy_unsent(&self, _sender: &NSMenuItem) {
             copy_unsent();
         }
+        #[unsafe(method(showDirector:))]
+        fn show_director(&self, _sender: &NSMenuItem) {
+            crate::app::show_director();
+        }
         #[unsafe(method(toggleLogin:))]
         fn toggle_login(&self, _sender: &NSMenuItem) {
             toggle_login();
@@ -59,6 +63,7 @@ impl Menu {
     pub fn new(mtm: MainThreadMarker) -> Menu {
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
         let copy = menu_item(mtm, "Copy last dictation", sel!(copyUnsent:), "");
+        let director = menu_item(mtm, "Show director", sel!(showDirector:), "");
         let login = menu_item(mtm, "Start at login", sel!(toggleLogin:), "");
         let quit = menu_item(mtm, "Quit Earshot", sel!(terminate:), "q");
         let delegate = Delegate::alloc(mtm).set_ivars(Ivars {
@@ -68,11 +73,13 @@ impl Menu {
         let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
         unsafe {
             copy.setTarget(Some(&delegate));
+            director.setTarget(Some(&delegate));
             login.setTarget(Some(&delegate));
         }
         let menu = NSMenu::new(mtm);
         menu.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         menu.addItem(&copy);
+        menu.addItem(&director);
         menu.addItem(&login);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&quit);

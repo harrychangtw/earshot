@@ -1,28 +1,36 @@
 //! Earshot: local system-wide dictation for macOS. Hold right Option, talk, let go.
 
 mod app;
+mod ask;
 mod audio;
 mod bench;
 mod command;
 mod config;
+mod content;
+mod director;
 mod ffi;
 mod folders;
 mod hotkey;
 mod insert;
+mod ipc;
+mod mcp;
+mod memory;
 mod menu;
 mod microphone;
 mod model;
 mod motion;
 mod overlay;
 mod raycast;
-mod roost;
+mod reply;
+mod reports;
 mod session;
+mod sessions;
 mod tap;
 mod text;
 mod waveform;
 mod writer;
 
-const USAGE: &str = "usage: earshot [download | transcribe WAV... | bench WAV [RUNS]]";
+const USAGE: &str = "usage: earshot [download | transcribe WAV... | bench WAV [RUNS] | mcp]";
 
 fn main() {
     // Without this ggml wakes the GPU driver twice a second for minutes after each dictation.
@@ -42,6 +50,11 @@ fn main() {
             Ok(runs) if runs > 0 => bench::run(wav, runs),
             _ => Err(USAGE.into()),
         },
+        ["mcp"] => mcp::serve(),
+        ["hook"] => {
+            ipc::hook();
+            Ok(())
+        }
         _ => Err(USAGE.into()),
     };
     if let Err(e) = done {

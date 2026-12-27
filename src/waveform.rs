@@ -47,9 +47,8 @@ fn bar_palette(command: bool) -> [(f64, f64, f64, f64); 3] {
 
 /// The gradient colours for the bars, at their evenly spaced locations: tip, centre, tip.
 fn bar_colors(command: bool) -> Retained<NSArray> {
-    let colors = bar_palette(command).map(|(r, g, b, a)| {
-        NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).CGColor()
-    });
+    let colors = bar_palette(command)
+        .map(|(r, g, b, a)| NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).CGColor());
     let objects = colors.each_ref().map(|color| {
         // SAFETY: CGColor is a CoreFoundation object stored in an NSArray as a bridged object.
         unsafe { &*(&**color as *const _ as *const AnyObject) }
@@ -195,6 +194,14 @@ impl Waveform {
         }
         CATransaction::commit();
         self.draw(0.0);
+    }
+
+    /// Moves the bars as they are to be centred on `x`, for a capsule wider than they are.
+    pub fn centre_on(&self, x: f64) {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.layer.setPosition(NSPoint::new(x, self.middle));
+        CATransaction::commit();
     }
 
     /// Makes every bar invisible at once, wherever they are, leaving their places and heights.
