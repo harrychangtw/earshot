@@ -70,6 +70,10 @@ enum Anim {
         start: Instant,
         /// Where the dash was, from the capsule's centre, when the exit began.
         offset: f64,
+        /// The width the capsule had when the exit began.
+        from: f64,
+        /// The exit started from a text label with no dash showing yet.
+        label: bool,
     },
 }
 
@@ -199,10 +203,21 @@ impl Overlay {
                     _ => self.start_exit(Instant::now()),
                 }
             }
-            Status::Listening => {
+            Status::Listening | Status::CommandListening => {
+                let command = matches!(status, Status::CommandListening);
+                // Upgrading a dictation to a command keeps the unfold already under way.
+                let already = self.panel.isVisible()
+                    && !self.bars_hidden
+                    && !self.waveform.layer.isHidden()
+                    && matches!(self.anim, Anim::Enter { .. } | Anim::Still);
                 self.restore_capsule();
-                self.waveform.clear();
+                self.waveform.set_command(command);
                 self.label.setHidden(true);
+                if already {
+                    self.start_timer();
+                    return;
+                }
+                self.waveform.clear();
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
                 self.waveform.layer.setHidden(false);
@@ -217,12 +232,17 @@ impl Overlay {
                 self.start_motion_timer();
                 self.start_timer();
             }
+            Status::Progress(text) => {
+                self.present_progress(text);
+            }
             Status::Writing => {
                 // A very short hold may still be unfolding, or a previous exit still closing:
                 // carry on from the capsule's current width.
                 let from = match self.anim {
                     Anim::Enter { start } => motion::enter_width(start.elapsed().as_secs_f64()),
-                    Anim::Exit { start, .. } => motion::exit_width(start.elapsed().as_secs_f64()),
+                    Anim::Exit { start, from, .. } => {
+                        motion::exit_width_from(start.elapsed().as_secs_f64(), from)
+                    }
                     _ => motion::FULL,
                 };
                 self.restore_capsule();
@@ -308,9 +328,14 @@ impl Overlay {
                     self.start_exit(now);
                 }
             }
-            Anim::Exit { start, offset } => {
+            Anim::Exit {
+                start,
+                offset,
+                from,
+                label,
+            } => {
                 let t = start.elapsed().as_secs_f64();
-                let width = motion::exit_width(t);
+                let width = motion::exit_width_from(t, from);
                 self.place_capsule(width);
                 let home = 1.0 - motion::return_home(t);
                 let scale = motion::dot_scale(t);
@@ -319,7 +344,7 @@ impl Overlay {
                     HEIGHT / 2.0,
                     motion::line_width(t) * scale,
                     motion::line_height(t) * scale,
-                    motion::exit_alpha(t),
+                    motion::exit_line_alpha(t, label),
                 );
                 let alpha = motion::exit_alpha(t);
                 motion::set_alpha(&self.glass, alpha);
@@ -334,21 +359,28 @@ impl Overlay {
     /// Begins the exit from the contracted capsule, with the dash where its glide left it.
     fn start_exit(&mut self, now: Instant) {
         self.label.setHidden(true);
-        let offset = match self.anim {
+        let label = matches!(self.anim, Anim::Still);
+        let (offset, from) = match self.anim {
             Anim::Process { start, from, .. } => {
                 let t = start.elapsed().as_secs_f64();
                 let width = motion::processing_width(t, from);
-                motion::line_x(t, width) - width / 2.0
+                (motion::line_x(t, width) - width / 2.0, width)
             }
             _ => {
-                // No processing look ran (should not happen in the app): hide the bars at once.
+                // A command's status label: the bars were hidden when it went up; leave them
+                // hidden and gather from the width the capsule has now.
                 self.waveform.collapse(motion::PROCESSING, 1.0, 0.0);
-                0.0
+                (0.0, self.panel.frame().size.width.max(motion::BLOB))
             }
         };
         self.restore_capsule();
-        self.place_capsule(motion::PROCESSING);
-        self.anim = Anim::Exit { start: now, offset };
+        self.place_capsule(from);
+        self.anim = Anim::Exit {
+            start: now,
+            offset,
+            from,
+            label,
+        };
         self.motion_tick();
         self.start_motion_timer();
     }
@@ -422,6 +454,14 @@ impl Overlay {
         let mut frame = NSRect::new(NSPoint::ZERO, NSSize::new(width.ceil(), HEIGHT));
         self.centre(&mut frame);
         self.panel.setFrame_display(frame, true);
+    }
+
+    /// Shows a command's status as a label in a capsule as wide as the text, until the next one.
+    fn present_progress(&mut self, text: &str) {
+        self.cancel_motion();
+        self.restore_capsule();
+        self.waveform.clear();
+        self.present_message(text);
     }
 
     /// Brings the pill up around a message, at the message's width.

@@ -24,13 +24,15 @@ pub const kCGEventSourceStatePrivate: i32 = -1;
 pub const kCGEventSourceStateCombinedSessionState: i32 = 0;
 pub const kCGEventSourceStateHIDSystemState: i32 = 1;
 
-pub const kCGEventFlagMaskShift: u64 = 0x0002_0000;
 pub const kCGEventFlagMaskControl: u64 = 0x0004_0000;
 
 pub const kCGEventFlagMaskCommand: u64 = 0x0010_0000;
 /// Device bits inside the event flags: which side's Option key is down.
 pub const NX_DEVICELALTKEYMASK: u64 = 0x20;
 pub const NX_DEVICERALTKEYMASK: u64 = 0x40;
+/// Device bits inside the event flags: which side's Shift key is down.
+pub const NX_DEVICELSHIFTKEYMASK: u64 = 0x02;
+pub const NX_DEVICERSHIFTKEYMASK: u64 = 0x04;
 
 pub type TapCallback =
     extern "C" fn(proxy: *mut c_void, ty: u32, event: CGEventRef, info: *mut c_void) -> CGEventRef;

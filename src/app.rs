@@ -1,12 +1,13 @@
 //! The running app: menu-bar item, overlay, key tap, microphone and model thread.
 
 use crate::audio::Recording;
+use crate::command;
 use crate::config::Config;
 use crate::ffi::{AXIsProcessTrustedWithOptions, CFTypeRef, kAXTrustedCheckOptionPrompt};
 use crate::insert::{front_app, restore_now};
 use crate::menu::Menu;
 use crate::overlay::{Hooks, Overlay};
-use crate::session::{Event, Problem, Session, Stage, Status};
+use crate::session::{Event, Problem, Session, Stage, Status, Task};
 use crate::writer::{Job, spawn};
 use crate::{microphone, model, tap};
 use block2::RcBlock;
@@ -21,6 +22,8 @@ use objc2_foundation::{
 };
 use std::cell::RefCell;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -43,11 +46,12 @@ thread_local! {
 
 /// Shows `status` from any thread.
 fn show(status: Status) {
+    let listening = matches!(status, Status::Listening | Status::CommandListening);
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("the main queue");
         SCREEN.with_borrow_mut(|s| {
             if let Some(s) = s {
-                s.menu.listening(status == Status::Listening, mtm);
+                s.menu.listening(listening, mtm);
                 s.overlay.show(&status);
             }
         });
@@ -89,7 +93,10 @@ struct Mac {
     /// The app in front when the hold began: every part of the dictation goes there.
     target: Option<i32>,
     jobs: Sender<Job>,
+    commands: Sender<command::Job>,
     events: Sender<Event>,
+    /// Number of the newest recording started; commands stop once it moves on.
+    latest: Arc<AtomicU64>,
 }
 
 impl Stage for Mac {
@@ -109,6 +116,8 @@ impl Stage for Mac {
             let _ = events.send(Event::Chunk(id));
         });
         self.recording = Some(recording.map_err(Problem::Failed)?);
+        // Only a recording that really opened may drop an older in-flight command.
+        self.latest.store(id, Ordering::SeqCst);
         Ok(())
     }
 
@@ -120,13 +129,27 @@ impl Stage for Mac {
         self.recording.take().map(|r| r.take()).unwrap_or_default()
     }
 
-    fn transcribe(&mut self, samples: Vec<f32>, released: Instant, copy: bool) {
+    fn transcribe(&mut self, id: u64, samples: Vec<f32>, released: Instant, task: Task) {
         let _ = self.jobs.send(Job::Write {
+            id,
             samples,
             released,
-            target: if copy { None } else { self.target },
-            copy,
+            target: if task == Task::Copy { None } else { self.target },
+            task,
         });
+    }
+
+    fn classify(&mut self, id: u64, text: String, target: Option<i32>, released: Instant) {
+        let _ = self.commands.send(command::Job::Route(command::Request {
+            id,
+            text,
+            target,
+            released,
+        }));
+    }
+
+    fn command_started(&mut self) {
+        let _ = self.commands.send(command::Job::Warm);
     }
 
     fn show(&mut self, status: Status) {
@@ -247,6 +270,8 @@ fn watch_accessibility() -> Receiver<()> {
 /// Waits for the permissions, then handles events for as long as the app runs.
 fn dictate(config: Config, trust: Receiver<()>) {
     let (events, incoming) = channel();
+    let latest = Arc::new(AtomicU64::new(0));
+    let commands = command::spawn(config.commands.clone(), events.clone(), latest.clone());
     let jobs = spawn(config, events.clone());
     microphone::ask();
     if model::present() {
@@ -275,7 +300,9 @@ fn dictate(config: Config, trust: Receiver<()>) {
         recording: None,
         target: None,
         jobs,
+        commands,
         events,
+        latest,
     });
     for event in incoming {
         session.on(event);
