@@ -1,9 +1,12 @@
-//! What the capsule holds besides the waveform: a line of text, plain or with a band of light
-//! sweeping through it while work is under way, a question card, or a reply card. Each is one view at its final
-//! size, so the capsule can grow or shrink over it without anything inside moving.
+//! What the capsule holds besides the waveform: a line of text, a line of work under way (see
+//! [`crate::progress`]), a question card, or a reply card. Each is one view at its final size, so
+//! the capsule can grow or shrink over it without anything inside moving.
 //! Main thread only.
 
+use crate::feed;
+use crate::motion;
 use crate::overlay::HEIGHT;
+use crate::progress::{self, Progress};
 use crate::reply::{self, Block, Span, Style};
 use crate::session::{AskPhase, QuestionView, ReplyView};
 use objc2::rc::Retained;
@@ -12,32 +15,22 @@ use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBorderType, NSColor, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
     NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSLineBreakMode,
-    NSScreen, NSScrollView, NSScrollerStyle, NSTextAlignment, NSTextField, NSView, NSWorkspace,
+    NSScreen, NSScrollView, NSScrollerStyle, NSTextAlignment, NSTextField, NSView,
 };
-use objc2_core_foundation::{CFType, CGPoint};
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSNumber, NSPoint,
-    NSRect, NSSize, NSString, ns_string,
+    NSAttributedString, NSDictionary, NSMutableAttributedString, NSPoint, NSRect, NSSize, NSString,
+    ns_string,
 };
 use objc2_quartz_core::{
-    CABasicAnimation, CAGradientLayer, CALayer, CAMediaTiming, CAMediaTimingFunction, CATextLayer,
-    CATransaction, kCAMediaTimingFunctionEaseOut,
+    CALayer, CAMediaTimingFunction, CATransaction, kCAMediaTimingFunctionEaseOut,
 };
 
 /// Side padding around a line of text.
 pub const PADDING: f64 = 22.0;
-const TEXT_SIZE: f64 = 13.0;
+pub const TEXT_SIZE: f64 = 13.0;
 
-/// The token count after a line of work under way, and the space before it.
-const COUNT_SIZE: f64 = 12.0;
-const COUNT_GAP: f64 = 6.0;
-
-/// The grey a working label rests at, and the white that sweeps through it.
-const SHIMMER_REST: f64 = 0.45;
-/// Half the width of the band of light, as a share of the text's width.
-const SHIMMER_BAND: f64 = 0.35;
-/// Seconds from one sweep to the next.
-const SHIMMER_PERIOD: f64 = 1.8;
+/// How much taller the pill is with a second row for the user's voice, below the line of work.
+pub const ROW: f64 = 28.0;
 
 /// The narrowest and widest a question card grows.
 const CARD_MIN: f64 = 320.0;
@@ -48,6 +41,8 @@ const CARD_TOP: f64 = 18.0;
 const CARD_BOTTOM: f64 = 14.0;
 const ROW_PAD: f64 = 8.0;
 const ROW_HEIGHT: f64 = 32.0;
+/// Above and below an option's text: one line sits in `ROW_HEIGHT`, more lines grow the row.
+const ROW_TEXT_PAD: f64 = 7.0;
 const ROW_GAP: f64 = 2.0;
 /// The number badge at the start of a row, and the gap after it.
 const KEYCAP: f64 = 20.0;
@@ -69,19 +64,35 @@ const ITEM_INDENT: f64 = 20.0;
 /// Seconds the highlight takes to slide to another row.
 const SLIDE: f64 = 0.16;
 
+/// The question on show, its highlight, and each option row's frame, top to bottom.
+struct Card {
+    shown: QuestionView,
+    highlight: Retained<CALayer>,
+    frames: Vec<NSRect>,
+}
+
 /// Something shown inside the capsule, at its final size.
 pub struct Content {
     pub view: Retained<NSView>,
     pub size: NSSize,
-    /// The question on show and its highlight, for a card.
-    card: Option<(QuestionView, Retained<CALayer>)>,
+    /// The question on show, for a card.
+    card: Option<Card>,
     /// The reply on show and the line hidden while the microphone is open: the hint on a full
     /// card, or the preview in a collapsed pill.
     reply: Option<(ReplyView, Retained<NSTextField>)>,
     /// There is more than fits, so it needs the pointer to scroll.
     pub scrolls: bool,
-    /// For a line of work under way: the width of its text alone, and the count after it.
-    counter: Option<(f64, Option<Retained<NSTextField>>)>,
+    /// What a full reply scrolls in.
+    scroll: Option<Retained<NSScrollView>>,
+    /// The line of work under way.
+    progress: Option<Progress>,
+    /// The row below that line for the user's voice, while there is one: whether the microphone is
+    /// open.
+    voice: Option<bool>,
+    /// The rows of what the director does are below that line. The voice takes their place.
+    feed: bool,
+    /// The line has made room for a row below it, and keeps to the pill's top edge.
+    raised: bool,
 }
 
 impl Content {
@@ -93,49 +104,108 @@ impl Content {
             card: None,
             reply: None,
             scrolls: false,
-            counter: None,
+            scroll: None,
+            progress: None,
+            voice: None,
+            feed: false,
+            raised: false,
         }
     }
 
-    /// Shows the count of `tokens` after a line of work under way. Returns whether the content
-    /// changed size.
-    pub fn count(&mut self, tokens: &str, mtm: MainThreadMarker) -> bool {
-        let Some((text, field)) = self.counter.as_mut() else {
-            return false;
-        };
-        let field = field.get_or_insert_with(|| {
-            let field = label("", COUNT_SIZE, regular(), 0.45, mtm);
-            // Digits of one width, so the count does not tremble as it rises.
-            field.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
-                COUNT_SIZE,
-                regular(),
-            )));
-            self.view.addSubview(&field);
-            field
-        });
-        field.setStringValue(&NSString::from_str(&format!("{tokens} tokens")));
-        field.sizeToFit();
-        let fit = field.frame().size;
-        let x = PADDING + *text + COUNT_GAP;
-        field.setFrameOrigin(NSPoint::new(x, (HEIGHT - fit.height) / 2.0));
-        let width = (x + fit.width + PADDING).ceil();
-        let changed = width != self.size.width;
-        self.size.width = width;
-        self.view.setFrameSize(self.size);
-        changed
-    }
-
-    /// One line of text. While work is under way (`working`) a band of light sweeps through it.
-    pub fn text(text: &str, working: bool, mtm: MainThreadMarker) -> Content {
+    /// One line of text.
+    pub fn text(text: &str, mtm: MainThreadMarker) -> Content {
         let label = label(text, TEXT_SIZE, regular(), 1.0, mtm);
         let fit = label.frame().size;
         let size = NSSize::new((fit.width + 2.0 * PADDING).ceil(), HEIGHT);
         let view = layered(size, mtm);
-        let origin = NSPoint::new(PADDING, (HEIGHT - fit.height) / 2.0);
-        put(&view, label, origin, TEXT_SIZE, working, mtm);
-        let mut content = Content::new(view, size);
-        content.counter = working.then_some((fit.width, None));
+        label.setFrameOrigin(NSPoint::new(PADDING, (HEIGHT - fit.height) / 2.0));
+        view.addSubview(&label);
+        Content::new(view, size)
+    }
+
+    /// A line of work under way, with the count of `tokens` after it once there is one.
+    pub fn progress(text: &str, tokens: Option<&str>, mtm: MainThreadMarker) -> Content {
+        let view = layered(NSSize::new(0.0, HEIGHT), mtm);
+        let mut progress = Progress::new(text, &view, mtm);
+        if let Some(tokens) = tokens {
+            progress.count(tokens, false, &view, mtm);
+        }
+        let mut content = Content::new(view, NSSize::new(progress.width(), HEIGHT));
+        content.progress = Some(progress);
         content
+    }
+
+    /// Sweeps `text` into the line of work under way. Returns whether there is one.
+    pub fn say(&mut self, text: &str, mtm: MainThreadMarker) -> bool {
+        self.change_progress(|progress, _| progress.say(text, true, mtm))
+    }
+
+    /// Rolls the count after the line of work under way to `tokens`. Returns whether there is one.
+    pub fn count(&mut self, tokens: &str, mtm: MainThreadMarker) -> bool {
+        self.change_progress(|progress, view| progress.count(tokens, true, view, mtm))
+    }
+
+    fn change_progress(&mut self, change: impl FnOnce(&mut Progress, &NSView)) -> bool {
+        let Some(progress) = self.progress.as_mut() else {
+            return false;
+        };
+        change(progress, &self.view);
+        self.fit_progress();
+        true
+    }
+
+    /// Opens the row for the user's voice below the line of work, or closes it with `None`.
+    pub fn speak(&mut self, voice: Option<bool>) {
+        if self.voice.is_none() {
+            // What it was before is no measure for the rows.
+            self.size.width = 0.0;
+        }
+        self.voice = voice;
+        self.raised |= voice.is_some();
+        self.fit_progress();
+    }
+
+    /// Opens or closes the room for the director's rows below the line of work.
+    pub fn set_feed(&mut self, open: bool) {
+        if self.progress.is_some() && self.feed != open {
+            self.feed = open;
+            self.raised |= open;
+            self.fit_progress();
+        }
+    }
+
+    /// Whether the director's rows are on show below the line of work.
+    pub fn feeding(&self) -> bool {
+        self.feed && self.voice.is_none()
+    }
+
+    /// Whether the row for the user's voice is there, and the microphone open.
+    pub fn voice(&self) -> Option<bool> {
+        self.voice
+    }
+
+    /// Takes the size of the line of work, and of the voice below it. That row does not narrow
+    /// under the bars.
+    fn fit_progress(&mut self) {
+        let Some(progress) = &self.progress else {
+            return;
+        };
+        let own = progress.width();
+        self.size = match self.voice {
+            None if self.feed => NSSize::new(own.max(progress::WIDTH), HEIGHT + feed::HEIGHT),
+            voice => rows_size(own, voice.map(|_| self.size.width)),
+        };
+        self.view.setFrameSize(NSSize::new(own, HEIGHT));
+    }
+
+    /// Whether this is a line of work under way.
+    pub fn working(&self) -> bool {
+        self.progress.is_some()
+    }
+
+    /// Draws what moves inside the content. Returns whether something still does.
+    pub fn tick(&mut self) -> bool {
+        self.progress.as_mut().is_some_and(Progress::tick)
     }
 
     /// The card for a question: who asks, unless it is Earshot itself, the question, a row for
@@ -146,26 +216,53 @@ impl Content {
         let source = (ask.owner.is_none() && !ask.source.is_empty())
             .then(|| label(&ask.source, HINT_SIZE, regular(), 0.5, mtm));
         let hint = label(
-            "right ⌥ speak  ·  esc dismiss",
+            "right ⇧ speak  ·  esc dismiss",
             HINT_SIZE,
             regular(),
             0.45,
             mtm,
         );
-        let options: Vec<_> = ask
+        // How wide each option reads on one line: that sets the card's width.
+        let natural: Vec<f64> = ask
             .options
             .iter()
-            .map(|option| label(option, TEXT_SIZE, regular(), 0.92, mtm))
+            .map(|option| {
+                label(option, TEXT_SIZE, regular(), 0.92, mtm)
+                    .frame()
+                    .size
+                    .width
+            })
             .collect();
 
         let one_line = label(&ask.question, QUESTION_SIZE, medium(), 1.0, mtm);
-        let widest = options
+        let widest = natural
             .iter()
-            .map(|option| option.frame().size.width + KEYCAP + KEYCAP_GAP)
+            .map(|width| width + KEYCAP + KEYCAP_GAP)
             .chain([one_line.frame().size.width, hint.frame().size.width])
             .fold(0.0, f64::max);
         let width = (widest + 2.0 * CARD_PAD).clamp(CARD_MIN, CARD_MAX).ceil();
         let inner = width - 2.0 * CARD_PAD;
+        let option_width = inner - KEYCAP - KEYCAP_GAP;
+
+        // Short options keep their natural one-line size; long ones wrap to the row's width.
+        let options: Vec<_> = ask
+            .options
+            .iter()
+            .zip(&natural)
+            .map(|(option, natural)| {
+                let field = wrapping(option, TEXT_SIZE, regular(), 0.92, option_width, mtm);
+                let fit = fit(&field, option_width);
+                let size = NSSize::new(
+                    if *natural > option_width {
+                        option_width
+                    } else {
+                        *natural
+                    },
+                    fit.height,
+                );
+                (field, size)
+            })
+            .collect();
 
         let question =
             NSTextField::wrappingLabelWithString(&NSString::from_str(&ask.question), mtm);
@@ -184,12 +281,11 @@ impl Content {
 
         let source_height = source.as_ref().map_or(0.0, |s| s.frame().size.height + 4.0);
         let hint_height = hint.frame().size.height;
-        let rows = options.len() as f64;
-        let rows_height = if options.is_empty() {
-            0.0
-        } else {
-            SECTION_GAP - ROW_PAD / 2.0 + rows * ROW_HEIGHT + (rows - 1.0) * ROW_GAP
-        };
+        let heights: Vec<f64> = options
+            .iter()
+            .map(|(_, size)| row_height(size.height))
+            .collect();
+        let rows_height = rows_block_height(&heights);
         let height = (CARD_TOP
             + source_height
             + question_height
@@ -221,18 +317,12 @@ impl Content {
             layer.addSublayer(&highlight);
         }
         top -= SECTION_GAP - ROW_PAD / 2.0;
-        for (index, option) in options.iter().enumerate() {
-            let row = NSRect::new(
-                NSPoint::new(
-                    CARD_PAD - ROW_PAD,
-                    top - ROW_HEIGHT - index as f64 * (ROW_HEIGHT + ROW_GAP),
-                ),
-                NSSize::new(inner + 2.0 * ROW_PAD, ROW_HEIGHT),
-            );
+        let frames = row_frames(&heights, top, inner);
+        for (index, ((option, size), &row)) in options.iter().zip(&frames).enumerate() {
             if index == shown.selected {
                 without_animation(|| highlight.setFrame(row));
             }
-            add_row(&view, index, option, row, inner, mtm);
+            add_row(&view, index, option, *size, row, mtm);
         }
         let origin = NSPoint::new(CARD_PAD, CARD_BOTTOM);
         if idle {
@@ -242,31 +332,35 @@ impl Content {
         }
 
         let mut content = Content::new(view, size);
-        content.card = Some((shown.clone(), highlight));
+        content.card = Some(Card {
+            shown: shown.clone(),
+            highlight,
+            frames,
+        });
         content
     }
 
     /// Slides the highlight when `shown` is the question already on show with only another option
     /// selected. Returns whether that was all there was to do.
     pub fn reselect(&mut self, shown: &QuestionView) -> bool {
-        let Some((current, highlight)) = self.card.as_mut() else {
+        let Some(card) = self.card.as_mut() else {
             return false;
         };
-        if current.ask != shown.ask || current.phase != shown.phase {
+        if card.shown.ask != shown.ask || card.shown.phase != shown.phase {
             return false;
         }
-        let rows = shown.selected as f64 - current.selected as f64;
-        let mut frame = highlight.frame();
-        frame.origin.y -= rows * (ROW_HEIGHT + ROW_GAP);
-        // SAFETY: a constant string of QuartzCore's.
-        let ease =
-            CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
-        CATransaction::begin();
-        CATransaction::setAnimationDuration(SLIDE);
-        CATransaction::setAnimationTimingFunction(Some(&ease));
-        highlight.setFrame(frame);
-        CATransaction::commit();
-        current.selected = shown.selected;
+        // Each row has its own frame, taller when its label wraps.
+        if let Some(&frame) = card.frames.get(shown.selected) {
+            // SAFETY: a constant string of QuartzCore's.
+            let ease =
+                CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
+            CATransaction::begin();
+            CATransaction::setAnimationDuration(SLIDE);
+            CATransaction::setAnimationTimingFunction(Some(&ease));
+            card.highlight.setFrame(frame);
+            CATransaction::commit();
+        }
+        card.shown.selected = shown.selected;
         true
     }
 
@@ -277,7 +371,7 @@ impl Content {
             return Content::collapsed_reply(shown, mtm);
         }
         let hint = label(
-            "hold right ⌥ to answer  ·  esc close",
+            "hold right ⇧ to answer  ·  esc close",
             HINT_SIZE,
             regular(),
             0.45,
@@ -345,8 +439,36 @@ impl Content {
         view.addSubview(&hint);
         let mut content = Content::new(view, size);
         content.scrolls = whole > visible;
+        content.scroll = Some(scroll);
         content.reply = Some((shown.clone(), hint));
         content
+    }
+
+    /// How far a reply is scrolled.
+    pub fn scrolled(&self) -> f64 {
+        self.scroll
+            .as_ref()
+            .map_or(0.0, |scroll| scroll.documentVisibleRect().origin.y)
+    }
+
+    /// Whether the reply card is scrolled all the way to its top, or does not scroll at all.
+    pub fn at_top(&self) -> bool {
+        let Some(scroll) = &self.scroll else {
+            return true;
+        };
+        let visible = scroll.documentVisibleRect();
+        let whole = scroll
+            .documentView()
+            .map_or(0.0, |view| view.frame().size.height);
+        visible.origin.y + visible.size.height >= whole - 0.5
+    }
+
+    /// Whether this is expanded content that a downward scroll folds back: a question card, a full
+    /// reply card, or the director's rows.
+    pub fn collapsible(&self) -> bool {
+        self.asked().is_some()
+            || self.feeding()
+            || self.reply.as_ref().is_some_and(|(view, _)| !view.collapsed)
     }
 
     /// The reply folded into one line of the capsule, its opening words cut short.
@@ -379,26 +501,82 @@ impl Content {
         true
     }
 
-    /// Whether this is a card with the microphone open for its answer.
+    /// Whether the microphone is open, with its bars at the foot of this.
     pub fn listening(&self) -> bool {
+        if self.voice == Some(true) {
+            return true;
+        }
         if let Some((reply, _)) = &self.reply {
             return reply.listening;
         }
         self.card
             .as_ref()
-            .is_some_and(|(view, _)| view.phase == AskPhase::Listening)
+            .is_some_and(|card| card.shown.phase == AskPhase::Listening)
     }
 
     /// The question this is the card for.
     pub fn asked(&self) -> Option<u64> {
-        self.card.as_ref().map(|(view, _)| view.ask.id)
+        self.card.as_ref().map(|card| card.shown.ask.id)
     }
 
-    /// Centres the content in a capsule `width` wide, standing on its bottom edge: that edge and
-    /// the centre stay put on the screen while the capsule changes size.
-    pub fn centre(&self, width: f64) {
-        let x = (width - self.size.width) / 2.0;
-        self.view.setFrameOrigin(NSPoint::new(x, 0.0));
+    /// Centres the content in a capsule of `size`, standing on its bottom edge: that edge and
+    /// the centre stay put on the screen while the capsule changes size. A line of work with
+    /// something below it goes up and down with the top edge instead.
+    pub fn centre(&self, size: NSSize) {
+        // A line of work under way changes its width together with the capsule.
+        let own = self
+            .progress
+            .as_ref()
+            .map_or(self.size.width, Progress::width_now);
+        let x = (size.width - own) / 2.0;
+        let y = if self.raised {
+            (size.height - HEIGHT).clamp(0.0, feed::HEIGHT.max(ROW))
+        } else {
+            0.0
+        };
+        self.view.setFrameOrigin(NSPoint::new(x, y));
+    }
+}
+
+/// The height of an option row whose text takes `text_height`: one line sits in `ROW_HEIGHT`,
+/// and wrapped lines grow the row to hold them with `ROW_TEXT_PAD` above and below.
+fn row_height(text_height: f64) -> f64 {
+    ROW_HEIGHT.max((text_height + 2.0 * ROW_TEXT_PAD).ceil())
+}
+
+/// The room the option rows take under the question, with the gap above and between them.
+fn rows_block_height(heights: &[f64]) -> f64 {
+    if heights.is_empty() {
+        return 0.0;
+    }
+    SECTION_GAP - ROW_PAD / 2.0
+        + heights.iter().sum::<f64>()
+        + (heights.len() as f64 - 1.0) * ROW_GAP
+}
+
+/// The frames of rows `heights` tall, `inner` wide plus `ROW_PAD` on each side, stacked down
+/// from `top` with `ROW_GAP` between them.
+fn row_frames(heights: &[f64], top: f64, inner: f64) -> Vec<NSRect> {
+    let mut y = top;
+    heights
+        .iter()
+        .map(|&height| {
+            let frame = NSRect::new(
+                NSPoint::new(CARD_PAD - ROW_PAD, y - height),
+                NSSize::new(inner + 2.0 * ROW_PAD, height),
+            );
+            y -= height + ROW_GAP;
+            frame
+        })
+        .collect()
+}
+
+/// The size of the pill around a line of work `own` wide. With the user's voice below it, it is a
+/// row taller, and no narrower than the waveform or than it has been, `voiced`.
+fn rows_size(own: f64, voiced: Option<f64>) -> NSSize {
+    match voiced {
+        Some(been) => NSSize::new(own.max(been).max(motion::FULL), HEIGHT + ROW),
+        None => NSSize::new(own, HEIGHT),
     }
 }
 
@@ -490,19 +668,20 @@ fn styled(spans: &[Span], size: f64, weight: NSFontWeight) -> Retained<NSAttribu
     Retained::into_super(whole)
 }
 
-/// One option: its number on a keycap, and its label, cut short if it cannot fit.
+/// One option: its number on a keycap, and its label at `size`, wrapped onto as many lines as it
+/// needs, both centred in `row`.
 fn add_row(
     view: &NSView,
     index: usize,
     option: &NSTextField,
+    size: NSSize,
     row: NSRect,
-    inner: f64,
     mtm: MainThreadMarker,
 ) {
     let cap = NSView::initWithFrame(
         NSView::alloc(mtm),
         NSRect::new(
-            NSPoint::new(CARD_PAD, row.origin.y + (ROW_HEIGHT - KEYCAP) / 2.0),
+            NSPoint::new(CARD_PAD, row.origin.y + (row.size.height - KEYCAP) / 2.0),
             NSSize::new(KEYCAP, KEYCAP),
         ),
     );
@@ -522,98 +701,14 @@ fn add_row(
     view.addSubview(&cap);
 
     let start = KEYCAP + KEYCAP_GAP;
-    let fit = option.frame().size;
-    option.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     option.setFrame(NSRect::new(
         NSPoint::new(
             CARD_PAD + start,
-            row.origin.y + (ROW_HEIGHT - fit.height) / 2.0,
+            row.origin.y + (row.size.height - size.height) / 2.0,
         ),
-        NSSize::new(fit.width.min(inner - start), fit.height),
+        size,
     ));
     view.addSubview(option);
-}
-
-/// Puts `label` in `view` at `origin`, or its shimmering twin while work is under way.
-fn put(
-    view: &NSView,
-    label: Retained<NSTextField>,
-    origin: NSPoint,
-    size: f64,
-    working: bool,
-    mtm: MainThreadMarker,
-) {
-    if working && let Some(layer) = view.layer() {
-        let frame = NSRect::new(origin, label.frame().size);
-        layer.addSublayer(&shimmer(&label.stringValue(), size, frame, mtm));
-    } else {
-        label.setFrameOrigin(origin);
-        view.addSubview(&label);
-    }
-}
-
-/// Grey text with a band of white sweeping through it from left to right, over and over. The
-/// window server runs the sweep, so it costs this process nothing while it plays.
-fn shimmer(text: &NSString, size: f64, frame: NSRect, mtm: MainThreadMarker) -> Retained<CALayer> {
-    let mask = CATextLayer::new();
-    let font = NSFont::systemFontOfSize(size);
-    // SAFETY: a text layer takes an NSString, and an NSFont is a CTFont.
-    unsafe {
-        mask.setString(Some(text));
-        mask.setFont(Some(&*(&*font as *const NSFont as *const CFType)));
-    }
-    mask.setFontSize(size);
-    let scale = NSScreen::mainScreen(mtm).map_or(2.0, |screen| screen.backingScaleFactor());
-    mask.setContentsScale(scale);
-    // A label keeps 2 points free on each side of its text.
-    mask.setFrame(NSRect::new(NSPoint::new(2.0, 0.0), frame.size));
-
-    let gradient = CAGradientLayer::new();
-    gradient.setFrame(frame);
-    gradient.setStartPoint(CGPoint::new(0.0, 0.5));
-    gradient.setEndPoint(CGPoint::new(1.0, 0.5));
-    let colors = [SHIMMER_REST, 1.0, SHIMMER_REST]
-        .map(|alpha| NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha).CGColor());
-    let colors = colors.each_ref().map(|color| {
-        // SAFETY: a CGColor is an object that an NSArray can hold.
-        unsafe { &*(&**color as *const _ as *const AnyObject) }
-    });
-    // SAFETY: the array holds CGColors, which is what the gradient expects.
-    unsafe {
-        gradient.setColors(Some(&NSArray::from_slice(&colors)));
-        gradient.setMask(Some(&mask));
-    }
-    let (from, to) = sweep();
-    gradient.setLocations(Some(&numbers(from)));
-    if !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
-        let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("locations")));
-        // SAFETY: locations are arrays of numbers.
-        unsafe {
-            animation.setFromValue(Some(&numbers(from)));
-            animation.setToValue(Some(&numbers(to)));
-        }
-        animation.setDuration(SHIMMER_PERIOD);
-        animation.setRepeatCount(f32::INFINITY);
-        animation.setRemovedOnCompletion(false);
-        // Counted from one fixed moment, so a new status carries on the sweep of the last.
-        animation.setBeginTime(1.0);
-        gradient.addAnimation_forKey(&animation, Some(ns_string!("shimmer")));
-    }
-    gradient.into_super()
-}
-
-/// Where the band's edges and centre are at the start and the end of a sweep: just out of the
-/// text on the left, then just out on the right, so the loop has no visible seam.
-fn sweep() -> ([f64; 3], [f64; 3]) {
-    let band = 2.0 * SHIMMER_BAND;
-    (
-        [-band, -SHIMMER_BAND, 0.0],
-        [1.0, 1.0 + SHIMMER_BAND, 1.0 + band],
-    )
-}
-
-fn numbers(values: [f64; 3]) -> Retained<NSArray<NSNumber>> {
-    NSArray::from_retained_slice(&values.map(NSNumber::new_f64))
 }
 
 fn without_animation(change: impl FnOnce()) {
@@ -645,6 +740,24 @@ fn bold() -> NSFontWeight {
     unsafe { NSFontWeightSemibold }
 }
 
+/// A label that wraps its text to `width`, in the system font, white with `alpha`.
+fn wrapping(
+    text: &str,
+    size: f64,
+    weight: NSFontWeight,
+    alpha: f64,
+    width: f64,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    label.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
+    label.setTextColor(Some(&NSColor::colorWithWhite_alpha(1.0, alpha)));
+    label.setSelectable(false);
+    label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    label.setPreferredMaxLayoutWidth(width);
+    label
+}
+
 /// A single-line label in the system font, white with `alpha`, at its natural size.
 fn label(
     text: &str,
@@ -665,14 +778,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_sweep_starts_and_ends_outside_the_text() {
-        let (from, to) = sweep();
-        assert!(from.iter().all(|x| *x <= 0.0));
-        assert!(to.iter().all(|x| *x >= 1.0));
-        for band in [from, to] {
-            assert!((band[1] - band[0] - SHIMMER_BAND).abs() < 1e-9);
-            assert!((band[2] - band[1] - SHIMMER_BAND).abs() < 1e-9);
-        }
+    fn a_voice_below_the_work_makes_the_pill_a_row_taller() {
+        assert_eq!(rows_size(120.0, None), NSSize::new(120.0, HEIGHT));
+        let tall = HEIGHT + ROW;
+        // The bars need their width, and the pill does not narrow under them.
+        assert_eq!(rows_size(120.0, Some(0.0)), NSSize::new(motion::FULL, tall));
+        assert_eq!(rows_size(200.0, Some(260.0)), NSSize::new(260.0, tall));
+        assert_eq!(rows_size(300.0, Some(260.0)), NSSize::new(300.0, tall));
     }
 
     #[test]
@@ -685,5 +797,56 @@ mod tests {
         let shown = reply_preview(&long);
         assert_eq!(shown.chars().count(), REPLY_PREVIEW);
         assert!(shown.ends_with('…'));
+    }
+
+    #[test]
+    fn a_one_line_option_keeps_the_row_it_had() {
+        // A 13pt line is about 16pt tall: it still sits in a 32pt row, centred as before.
+        assert_eq!(row_height(16.0), ROW_HEIGHT);
+        let frames = row_frames(&[ROW_HEIGHT, ROW_HEIGHT], 100.0, 400.0);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            frames[0].origin,
+            NSPoint::new(CARD_PAD - ROW_PAD, 100.0 - ROW_HEIGHT)
+        );
+        assert_eq!(
+            frames[0].size,
+            NSSize::new(400.0 + 2.0 * ROW_PAD, ROW_HEIGHT)
+        );
+        assert_eq!(
+            frames[1].origin.y,
+            100.0 - ROW_HEIGHT - ROW_GAP - ROW_HEIGHT
+        );
+    }
+
+    #[test]
+    fn a_wrapped_option_grows_its_row_to_fit_every_line() {
+        let two = row_height(32.0);
+        let three = row_height(48.0);
+        assert_eq!(two, 32.0 + 2.0 * ROW_TEXT_PAD);
+        assert!(two > ROW_HEIGHT);
+        assert!(three > two);
+        // Stacked top to bottom: no overlap, ROW_GAP between one row and the next.
+        let frames = row_frames(&[ROW_HEIGHT, two, three], 200.0, 400.0);
+        let bottom = |i: usize| frames[i].origin.y;
+        let top = |i: usize| frames[i].origin.y + frames[i].size.height;
+        assert_eq!(top(0), 200.0);
+        assert_eq!(top(1), bottom(0) - ROW_GAP);
+        assert_eq!(top(2), bottom(1) - ROW_GAP);
+        assert_eq!(frames[1].size.height, two);
+        assert_eq!(frames[2].size.height, three);
+        assert_eq!(frames[1].size.width, 400.0 + 2.0 * ROW_PAD);
+    }
+
+    #[test]
+    fn the_question_card_grows_by_what_a_wrapped_row_adds() {
+        let flat = rows_block_height(&[ROW_HEIGHT, ROW_HEIGHT]);
+        let wrapped = rows_block_height(&[ROW_HEIGHT, row_height(32.0)]);
+        assert_eq!(
+            flat,
+            SECTION_GAP - ROW_PAD / 2.0 + 2.0 * ROW_HEIGHT + ROW_GAP
+        );
+        assert_eq!(wrapped - flat, row_height(32.0) - ROW_HEIGHT);
+        assert_eq!(rows_block_height(&[]), 0.0);
     }
 }

@@ -6,7 +6,7 @@
 use crate::overlay::HEIGHT;
 use crate::waveform::CAPSULE_WIDTH;
 use objc2::rc::Retained;
-use objc2_app_kit::NSColor;
+use objc2_app_kit::{NSColor, NSWorkspace};
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{CALayer, CATransaction};
@@ -28,6 +28,15 @@ pub const MORPH: f64 = 0.26;
 /// The old content fades out, and the new one fades in after a short wait.
 const LEAVE: f64 = 0.12;
 const ARRIVE_AFTER: f64 = 0.06;
+/// A new text of work under way sweeps up into the place of the old one.
+pub const SWEEP: f64 = 0.38;
+/// The share of its way up after which the old text is gone.
+const TEXT_GONE: f64 = 0.45;
+/// A digit of the token count rolls to its new value: nearly as long as the wait for the next
+/// reading, so the count hardly rests while tokens come in. Each place starts after the one to its
+/// right.
+pub const ROLL: f64 = 0.6;
+pub const ROLL_STAGGER: f64 = 0.05;
 /// The contraction to the processing width.
 pub const SHRINK: f64 = 0.16;
 /// The bars slide together into the dash at the centre.
@@ -39,6 +48,16 @@ pub const GLIDE: f64 = 0.35;
 pub const FLOOR: f64 = MERGE + GLIDE;
 /// The dash glides back to the centre and narrows into the dot as the capsule closes.
 pub const GATHER: f64 = 0.16;
+/// How much longer a large card takes to close, and how far its sides then have to go.
+const GATHER_MORE: f64 = 0.3;
+const FAR: f64 = 600.0;
+/// The share of the gathering in which a card comes down to the pill's height: a little ahead of
+/// its width, so it closes as a pill and not as a column.
+const LOWER: f64 = 0.85;
+/// The share of the gathering after which the dash of a text or a card comes in.
+const DASH_AFTER: f64 = 0.35;
+/// What a pill or card held fades out as it starts to close, before its edges reach it.
+const CLEAR: f64 = 0.12;
 /// The dot rests, breathing once inside the circle.
 pub const BLOB_HOLD: f64 = 0.08;
 /// The circle and dot fade and shrink away.
@@ -84,13 +103,19 @@ pub fn ease_in_out(t: f64) -> f64 {
     }
 }
 
+/// Slow, steady, slow: gentler in the middle than [`ease_in_out`], for something large.
+pub fn ease_gently(t: f64) -> f64 {
+    let t = clamp01(t);
+    t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+}
+
 fn lerp(from: f64, to: f64, t: f64) -> f64 {
     from + (to - from) * t
 }
 
-/// Capsule width, `seconds` after listening starts, opening from `from` to the full capsule.
-pub fn enter_width_from(seconds: f64, from: f64) -> f64 {
-    lerp(from, FULL, ease_out(seconds / ENTER))
+/// Capsule width, `seconds` after listening starts, opening from `from` to `to`.
+pub fn enter_width(seconds: f64, from: f64, to: f64) -> f64 {
+    lerp(from, to, ease_out(seconds / ENTER))
 }
 
 /// Capsule height, `seconds` after listening starts, from a card `from` tall down to the pill.
@@ -101,8 +126,29 @@ pub fn enter_height_from(seconds: f64, from: f64) -> f64 {
 /// A side of the capsule, `seconds` into its change from `from` to `to`: off at once, then
 /// settling gently.
 pub fn morph(seconds: f64, from: f64, to: f64) -> f64 {
-    let t = clamp01(seconds / MORPH);
+    settle(seconds, MORPH, from, to)
+}
+
+/// `from` to `to` in `duration` seconds: off at once, then settling gently. There at once if it
+/// takes no time.
+pub fn settle(seconds: f64, duration: f64, from: f64, to: f64) -> f64 {
+    if seconds >= duration {
+        return to;
+    }
+    let t = clamp01(seconds / duration);
     lerp(from, to, 1.0 - (1.0 - t).powi(4))
+}
+
+/// How far above its place item `index` of a rolling strip is, with the items `pitch` apart and
+/// item `position` in place: below it before its turn, and above it after.
+pub fn rise(position: f64, index: usize, pitch: f64) -> f64 {
+    (position - index as f64) * pitch
+}
+
+/// How visible text `index` of a sweep is while text `position` is in place: it dissolves on its
+/// way up, so it is gone before it comes near the capsule's edge.
+pub fn leaving_text(position: f64, index: usize) -> f64 {
+    1.0 - smooth((position - index as f64) / TEXT_GONE)
 }
 
 /// How visible the content being replaced is.
@@ -112,13 +158,23 @@ pub fn leaving_alpha(seconds: f64) -> f64 {
 
 /// How visible the new content is: fully, by the time the capsule has its size.
 pub fn arriving_alpha(seconds: f64) -> f64 {
-    let t = clamp01((seconds - ARRIVE_AFTER) / (MORPH - ARRIVE_AFTER));
+    smooth((seconds - ARRIVE_AFTER) / (MORPH - ARRIVE_AFTER))
+}
+
+fn smooth(t: f64) -> f64 {
+    let t = clamp01(t);
     t * t * (3.0 - 2.0 * t)
 }
 
 /// How visible the bars are during the unfold: they fade in as the capsule opens.
 pub fn enter_reveal(seconds: f64) -> f64 {
     ease_out(seconds / ENTER)
+}
+
+/// How visible the user's voice is on a second row that is open by `share`: not at all until the
+/// line above it is halfway out of the way.
+pub fn row_reveal(share: f64) -> f64 {
+    (2.0 * share - 1.0).clamp(0.0, 1.0)
 }
 
 /// Capsule width, `seconds` after the key is released, starting from `from`.
@@ -163,13 +219,34 @@ pub fn floor_wait(since_release: f64) -> f64 {
     (FLOOR - since_release).max(0.0)
 }
 
+/// How long a capsule of `width` and `height` takes to gather: longer from farther away.
+pub fn gather_time(width: f64, height: f64) -> f64 {
+    let far = (width - PROCESSING).max(0.0) + (height - HEIGHT).max(0.0);
+    GATHER + GATHER_MORE * clamp01(far / FAR).sqrt()
+}
+
+/// Where in the exit's choreography a capsule that gathers in `gather` seconds is, `seconds` after
+/// its exit began: only the gathering is stretched.
+pub fn exit_clock(seconds: f64, gather: f64) -> f64 {
+    if seconds < gather {
+        seconds / gather * GATHER
+    } else {
+        seconds - gather + GATHER
+    }
+}
+
+/// How visible the content of a capsule is, `seconds` after its exit began.
+pub fn clearing_alpha(seconds: f64) -> f64 {
+    1.0 - smooth(seconds / CLEAR)
+}
+
 /// Capsule width, `seconds` into the exit from a capsule `from` wide: it gathers into the blob
 /// and fades away.
 pub fn exit_width_from(seconds: f64, from: f64) -> f64 {
     let t = seconds.clamp(0.0, EXIT);
     let hold = GATHER + BLOB_HOLD;
     if t < GATHER {
-        lerp(from, BLOB, ease_in_out(t / GATHER))
+        lerp(from, BLOB, ease_gently(t / GATHER))
     } else if t < hold {
         BLOB
     } else {
@@ -180,19 +257,19 @@ pub fn exit_width_from(seconds: f64, from: f64) -> f64 {
 /// Capsule height, `seconds` into the exit from a capsule `from` tall: a card is down to the pill
 /// by the time it is a circle.
 pub fn exit_height_from(seconds: f64, from: f64) -> f64 {
-    lerp(from, HEIGHT, ease_in_out(seconds / GATHER))
+    lerp(from, HEIGHT, ease_gently(seconds / (LOWER * GATHER)))
 }
 
 /// How far the dash has returned to the capsule's centre, `seconds` into the exit: 0 to 1.
 pub fn return_home(seconds: f64) -> f64 {
-    ease_in_out(seconds / GATHER)
+    ease_gently(seconds / GATHER)
 }
 
 /// How far the dash has narrowed into the dot, `seconds` into the exit: its width goes from
 /// the dash's to the dot's, and its height from the dash's to the dot's, so it becomes the
 /// round dot rather than crossing over to it.
 pub fn narrow(seconds: f64) -> f64 {
-    ease_in_out(seconds / GATHER)
+    ease_gently(seconds / GATHER)
 }
 
 /// The dash's width, `seconds` into the exit: from the line's width down to the dot's.
@@ -230,10 +307,10 @@ pub fn exit_alpha(seconds: f64) -> f64 {
 }
 
 /// The dash's opacity during the exit. A command's label has no dash on screen yet, so the dash
-/// fades in as it narrows into the dot instead of popping up at full size.
+/// fades in as it narrows into the dot, once the label has cleared.
 pub fn exit_line_alpha(seconds: f64, from_label: bool) -> f64 {
     if from_label {
-        exit_alpha(seconds) * ease_out(seconds / GATHER)
+        exit_alpha(seconds) * smooth((seconds / GATHER - DASH_AFTER) / (1.0 - DASH_AFTER))
     } else {
         exit_alpha(seconds)
     }
@@ -292,6 +369,11 @@ impl Line {
     }
 }
 
+/// Whether macOS is set to reduce motion.
+pub fn reduce_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
 /// Back to full opacity, with no fade left running.
 pub fn unfade(layer: &CALayer) {
     CATransaction::begin();
@@ -315,7 +397,15 @@ mod tests {
     use crate::waveform::visible_opacity;
 
     fn enter_width_from_blob(seconds: f64) -> f64 {
-        enter_width_from(seconds, BLOB)
+        enter_width(seconds, BLOB, FULL)
+    }
+
+    #[test]
+    fn a_second_row_shows_once_there_is_room() {
+        assert_eq!(row_reveal(0.0), 0.0);
+        assert_eq!(row_reveal(0.5), 0.0);
+        assert_eq!(row_reveal(1.0), 1.0);
+        assert_eq!(row_reveal(4.0), 1.0);
     }
 
     #[test]
@@ -333,6 +423,34 @@ mod tests {
         }
         assert_eq!((leaving_alpha(0.0), leaving_alpha(MORPH)), (1.0, 0.0));
         assert_eq!((arriving_alpha(0.0), arriving_alpha(MORPH)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn a_strip_rolls_upward_with_one_item_in_place_at_a_time() {
+        let pitch = 18.0;
+        assert_eq!(rise(0.0, 0, pitch), 0.0);
+        assert_eq!(rise(0.0, 1, pitch), -pitch);
+        assert_eq!(rise(1.0, 0, pitch), pitch);
+        assert_eq!(rise(1.0, 1, pitch), 0.0);
+        // Every item only ever goes up, and stops exactly in its place.
+        let at = |seconds: f64| settle(seconds, ROLL, 0.0, 3.0);
+        let mut last = rise(at(0.0), 3, pitch);
+        for step in 1..=60 {
+            let now = rise(at(ROLL * step as f64 / 60.0), 3, pitch);
+            assert!(now >= last && now <= 0.0);
+            last = now;
+        }
+        assert_eq!(last, 0.0);
+        assert_eq!(settle(0.0, 0.0, 1.0, 2.0), 2.0);
+    }
+
+    #[test]
+    fn the_old_text_is_gone_long_before_it_is_out_of_the_way() {
+        assert_eq!(leaving_text(0.0, 0), 1.0);
+        assert_eq!(leaving_text(TEXT_GONE, 0), 0.0);
+        assert_eq!(leaving_text(1.0, 0), 0.0);
+        // The new one is whole all the way.
+        assert_eq!((leaving_text(0.0, 1), leaving_text(1.0, 1)), (1.0, 1.0));
     }
 
     #[test]
@@ -413,7 +531,7 @@ mod tests {
         const { assert!(LINE_WIDTH > LINE_HEIGHT) };
         // The processing capsule still leaves bars visible in its middle.
         let visible = (0..crate::waveform::BARS)
-            .filter(|&bar| visible_opacity(bar, PROCESSING) > 0.0)
+            .filter(|&bar| visible_opacity(bar, crate::waveform::BARS, PROCESSING) > 0.0)
             .count();
         assert!(visible > 0 && visible < crate::waveform::BARS);
     }
@@ -428,6 +546,50 @@ mod tests {
         assert_eq!(floor_wait(FLOOR), 0.0);
         assert_eq!(floor_wait(2.0), 0.0);
         const { assert!(FLOOR > SHRINK && FLOOR > MERGE) };
+    }
+
+    #[test]
+    fn a_large_card_takes_its_time_to_close_and_dictation_does_not() {
+        assert_eq!(gather_time(PROCESSING, HEIGHT), GATHER);
+        let pill = gather_time(240.0, HEIGHT);
+        let card = gather_time(520.0, 420.0);
+        assert!(GATHER < pill && pill < card);
+        assert!(card <= GATHER + GATHER_MORE);
+        for gather in [GATHER, pill, card] {
+            assert_eq!(exit_clock(0.0, gather), 0.0);
+            assert!((exit_clock(gather, gather) - GATHER).abs() < 1e-9);
+            assert!((exit_clock(gather + 0.1, gather) - GATHER - 0.1).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_card_closes_evenly_and_clears_before_its_edges_reach_the_text() {
+        let (width, height) = (520.0, 420.0);
+        let gather = gather_time(width, height);
+        let size = |seconds: f64| {
+            let t = exit_clock(seconds, gather);
+            (exit_width_from(t, width), exit_height_from(t, height))
+        };
+        let mut last = size(0.0);
+        assert_eq!(last, (width, height));
+        for step in 1..=100 {
+            let seconds = gather * step as f64 / 100.0;
+            let now = size(seconds);
+            // It only ever shrinks, without a lurch, and never stands taller than wide.
+            assert!(now.0 <= last.0 && now.1 <= last.1);
+            assert!(last.0 - now.0 < 0.03 * width && last.1 - now.1 < 0.03 * height);
+            assert!(now.0 + 1e-9 >= now.1);
+            // Whatever the edge has cut into has faded by half and more.
+            if height - now.1 > 40.0 {
+                assert!(clearing_alpha(seconds) < 0.5);
+            }
+            last = now;
+        }
+        assert_eq!(last, (BLOB, HEIGHT));
+        assert_eq!((clearing_alpha(0.0), clearing_alpha(CLEAR)), (1.0, 0.0));
+        // The dash waits for the text to clear.
+        assert_eq!(exit_line_alpha(GATHER * DASH_AFTER, true), 0.0);
+        assert!(clearing_alpha(gather * DASH_AFTER) < 0.05);
     }
 
     #[test]

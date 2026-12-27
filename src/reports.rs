@@ -1,7 +1,8 @@
 //! Status reports from the voice-command director: one small circle for each, in a row just below
 //! the pill. The ring in a circle runs out over [`SHOWN`] and the circle leaves with it. While the
 //! pointer is on a circle its ring stands still and it opens to show the report; a click
-//! dismisses it. The circles never take focus. Main thread only.
+//! dismisses it, and on the circle of a queued command it sends that command now. The circles
+//! never take focus. Main thread only.
 
 use crate::ask::clip;
 use crate::motion;
@@ -54,6 +55,8 @@ pub struct Hooks {
     pub pointer: fn(bool),
     /// Time for the next motion frame: call `motion_tick`.
     pub motion: fn(),
+    /// A queued-message circle was clicked: ask the director to send it now.
+    pub send_now: fn(),
 }
 
 /// `text` as the one short line a circle shows.
@@ -106,6 +109,8 @@ struct Pose {
 
 struct Circle {
     id: u64,
+    /// Shows a command spoken while another was under way, which a click sends now.
+    queued: bool,
     panel: Retained<NSPanel>,
     ring: Retained<CAShapeLayer>,
     label: Retained<NSTextField>,
@@ -151,6 +156,15 @@ impl Reports {
 
     /// Adds a circle for the report `text` at the end of the row.
     pub fn add(&mut self, text: &str) {
+        self.add_circle(text, false);
+    }
+
+    /// Adds a circle for a queued command, which sends it now when clicked.
+    pub fn add_queued(&mut self, text: &str) {
+        self.add_circle(text, true);
+    }
+
+    fn add_circle(&mut self, text: &str, queued: bool) {
         if self.circles.is_empty() {
             let Some(screen) = NSScreen::mainScreen(self.mtm) else {
                 return;
@@ -169,7 +183,7 @@ impl Reports {
             }
         }
         self.next += 1;
-        let mut circle = Circle::new(self.next, text, self.hooks, self.mtm);
+        let mut circle = Circle::new(self.next, text, queued, self.hooks, self.mtm);
         circle.start_countdown(self.hooks);
         self.circles.push(circle);
         self.arrange();
@@ -196,6 +210,9 @@ impl Reports {
             .find(|c| !c.leaving && c.holds(at))
             .map(|c| c.id);
         if clicked && let Some(circle) = self.circles.iter_mut().find(|c| Some(c.id) == on) {
+            if circle.queued {
+                (self.hooks.send_now)();
+            }
             circle.leave();
             on = None;
         }
@@ -299,7 +316,7 @@ impl Reports {
 }
 
 impl Circle {
-    fn new(id: u64, text: &str, hooks: Hooks, mtm: MainThreadMarker) -> Circle {
+    fn new(id: u64, text: &str, queued: bool, hooks: Hooks, mtm: MainThreadMarker) -> Circle {
         let frame = NSRect::new(NSPoint::ZERO, NSSize::new(SIZE, SIZE));
         let (panel, _, tint) = glass_panel(frame, mtm);
         panel.setIgnoresMouseEvents(false);
@@ -363,6 +380,7 @@ impl Circle {
         };
         Circle {
             id,
+            queued,
             panel,
             ring,
             label,

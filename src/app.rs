@@ -4,12 +4,14 @@ use crate::ask::Answer;
 use crate::audio::{Input, Recording};
 use crate::command;
 use crate::config::Config;
+use crate::director;
+use crate::feed::Activity;
 use crate::ffi::{AXIsProcessTrustedWithOptions, CFTypeRef, kAXTrustedCheckOptionPrompt};
 use crate::insert::{front_app, restore_now};
 use crate::menu::Menu;
 use crate::overlay::{Hooks, Overlay};
 use crate::reports::{self, Reports};
-use crate::session::{Event, Problem, Session, Stage, Status, Task};
+use crate::session::{Event, Problem, Session, Stage, Status, Task, Voice};
 use crate::tap::CardKeys;
 use crate::writer::{Job, spawn};
 use crate::{ipc, microphone, model, tap};
@@ -25,8 +27,7 @@ use objc2_foundation::{
 };
 use std::cell::RefCell;
 use std::ptr::NonNull;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -50,10 +51,14 @@ thread_local! {
     static SCREEN: RefCell<Option<Screen>> = const { RefCell::new(None) };
 }
 
+/// The director of the running app, once its worker has started.
+static DIRECTOR: OnceLock<director::Link> = OnceLock::new();
+
 /// Shows `status` from any thread.
 fn show(status: Status) {
     let listening = match &status {
         Status::Listening | Status::CommandListening => true,
+        Status::Busy { voice, .. } => *voice != Voice::Writing,
         Status::Reply(reply) => reply.listening,
         _ => false,
     };
@@ -81,13 +86,28 @@ fn expire(shown: u64) {
     });
 }
 
-/// A full reply card has been up for its full time: let the session fold it.
-fn expire_reply(shown: u64) {
-    SCREEN.with_borrow(|s| {
+/// Lets the session close the reply card once the user has left it alone for long enough.
+fn look_at_reply() {
+    SCREEN.with_borrow_mut(|s| {
         if let Some(s) = s
-            && s.overlay.showing(shown)
+            && s.overlay.reply_due()
         {
             let _ = s.events.send(Event::ReplyExpired);
+        }
+    });
+}
+
+/// A downward scroll over the pill: folds an expanded card, dismisses a question, or closes the
+/// director's rows. Does nothing when the screen is borrowed by whatever produced the event.
+fn scroll_over_pill(x: f64, y: f64, dx: f64, dy: f64) {
+    let _ = SCREEN.try_with(|screen| {
+        let Ok(mut screen) = screen.try_borrow_mut() else {
+            return;
+        };
+        if let Some(s) = screen.as_mut()
+            && s.overlay.scrolled((x, y), dx, dy)
+        {
+            let _ = s.events.send(Event::Collapse);
         }
     });
 }
@@ -108,9 +128,35 @@ fn motion() {
     });
 }
 
+/// A command has worked for a while: its rows may open.
+fn open_feed() {
+    with_overlay(Overlay::open_feed);
+}
+
+fn with_overlay(f: impl FnOnce(&mut Overlay)) {
+    SCREEN.with_borrow_mut(|s| {
+        if let Some(s) = s {
+            f(&mut s.overlay);
+        }
+    });
+}
+
 /// Shows a director's report from any thread.
 fn report(text: String) {
     DispatchQueue::main().exec_async(move || with_reports(|r| r.add(&text)));
+}
+
+/// Shows the dot of a queued command from any thread.
+fn queued(text: String) {
+    DispatchQueue::main()
+        .exec_async(move || with_reports(|r| r.add_queued(&format!("Queued: {text}"))));
+}
+
+/// Sends the queued command now, from the main thread when its dot is clicked.
+fn send_queued_now() {
+    if let Some(director) = DIRECTOR.get() {
+        director.send_now();
+    }
 }
 
 fn with_reports(f: impl FnOnce(&mut Reports)) {
@@ -128,6 +174,7 @@ const REPORT_HOOKS: reports::Hooks = reports::Hooks {
         DispatchQueue::main().exec_async(move || with_reports(|r| r.pointer(clicked)));
     },
     motion: || with_reports(Reports::motion_tick),
+    send_now: send_queued_now,
 };
 
 /// Brings up the director's window, from the menu.
@@ -159,14 +206,12 @@ struct Mac {
     jobs: Sender<Job>,
     commands: Sender<command::Job>,
     events: Sender<Event>,
-    /// Number of the newest recording started; commands stop once it moves on.
-    latest: Arc<AtomicU64>,
 }
 
 impl Mac {
-    /// Opens the microphone for recording `id`. A recording that supersedes drops an older
-    /// in-flight command only once it really opened; a spoken answer does not supersede.
-    fn open_mic(&mut self, id: u64, supersede: bool) -> Result<(), Problem> {
+    /// Opens the microphone for recording `id`. What is said goes to the app in front now, unless
+    /// it is an answer (`typed` is false).
+    fn open_mic(&mut self, id: u64, typed: bool) -> Result<(), Problem> {
         if !microphone::granted() {
             microphone::ask();
             return Err(Problem::MicrophoneDenied);
@@ -176,7 +221,7 @@ impl Mac {
         }
         // Loads while the user talks, if it was freed.
         let _ = self.jobs.send(Job::Warm);
-        if supersede {
+        if typed {
             self.target = front_app();
         }
         let events = self.events.clone();
@@ -184,9 +229,6 @@ impl Mac {
             let _ = events.send(Event::Chunk(id));
         });
         self.recording = Some(recording.map_err(Problem::Failed)?);
-        if supersede {
-            self.latest.store(id, Ordering::SeqCst);
-        }
         Ok(())
     }
 }
@@ -247,14 +289,20 @@ impl Stage for Mac {
         report(text);
     }
 
+    fn queued(&mut self, text: &str) {
+        queued(text.to_owned());
+    }
+
     fn tokens(&mut self, tokens: String) {
-        DispatchQueue::main().exec_async(move || {
-            SCREEN.with_borrow_mut(|s| {
-                if let Some(s) = s {
-                    s.overlay.tokens(tokens);
-                }
-            });
-        });
+        DispatchQueue::main().exec_async(move || with_overlay(|o| o.tokens(tokens)));
+    }
+
+    fn activity(&mut self, activity: Activity) {
+        DispatchQueue::main().exec_async(move || with_overlay(|o| o.activity(&activity)));
+    }
+
+    fn next_command(&mut self) {
+        DispatchQueue::main().exec_async(|| with_overlay(Overlay::next_command));
     }
 }
 
@@ -270,9 +318,11 @@ pub fn run() {
         overlay: Overlay::new(
             Hooks {
                 expire,
-                expire_reply,
+                reply: look_at_reply,
                 tick,
                 motion,
+                feed: open_feed,
+                scroll: scroll_over_pill,
             },
             mtm,
         ),
@@ -285,6 +335,7 @@ pub fn run() {
         warn(format!("Settings not read, using defaults: {e}"));
         Config::default()
     });
+    with_overlay(|o| o.feeds = config.activity_feed);
     std::thread::Builder::new()
         .name("earshot-session".into())
         .spawn(move || dictate(config, trust, events, incoming))
@@ -374,10 +425,9 @@ fn watch_accessibility() -> Receiver<()> {
 
 /// Waits for the permissions, then handles events for as long as the app runs.
 fn dictate(config: Config, trust: Receiver<()>, events: Sender<Event>, incoming: Receiver<Event>) {
-    let latest = Arc::new(AtomicU64::new(0));
     let input = Input::parse(&config.input_device);
-    let (commands, director) =
-        command::spawn(config.commands.clone(), events.clone(), latest.clone());
+    let (commands, director) = command::spawn(config.commands.clone(), events.clone());
+    let _ = DIRECTOR.set(director.clone());
     if let Err(e) = ipc::serve(ipc::Context {
         events: events.clone(),
         commands: commands.clone(),
@@ -416,7 +466,6 @@ fn dictate(config: Config, trust: Receiver<()>, events: Sender<Event>, incoming:
         jobs,
         commands,
         events,
-        latest,
     });
     for event in incoming {
         session.on(event);

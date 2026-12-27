@@ -201,8 +201,83 @@ pub fn hook(id: &str, event: &Value) {
         let _ = save(&dir, &record);
     }
     if let Some(summary) = news {
-        let _ = crate::ipc::request("report", json!({ "summary": summary }));
+        // `session` lets Earshot wake the director to read the session and report back.
+        let _ = crate::ipc::request("report", json!({ "summary": summary, "session": id }));
     }
+}
+
+/// The notice typed into the director's window when session `id` has news for the user, from the
+/// record its hook has just saved. `None` for an unknown session or one with nothing to report.
+pub fn notice_for(id: &str) -> Option<String> {
+    notice_at(&folder(), id)
+}
+
+fn notice_at(dir: &Path, id: &str) -> Option<String> {
+    // The id names a file.
+    if id.is_empty() || id.contains(['/', '.']) {
+        return None;
+    }
+    let record = load(&dir.join(format!("{id}.json")))?;
+    notice(&record)
+}
+
+/// What the director is told of a session it started and Earshot watches: what became of it, and
+/// what to do about it. Only a session that has finished, failed or needs the user has one.
+fn notice(record: &Record) -> Option<String> {
+    let id = &record.id;
+    let project = if record.project.is_empty() {
+        "a project"
+    } else {
+        &record.project
+    };
+    let on_card = "call report_status with one short line if that is all they need and then stop, \
+                   or write it in your last message, which appears on the card";
+    let (what, guidance) = match record.state {
+        State::Done => {
+            let said = first_line(&record.said);
+            let says = if said.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " Its last message begins: \"{}\".",
+                    clip(&said, SAID_LISTED)
+                )
+            };
+            (
+                format!("Session {id} ({project}) finished its turn.{says}"),
+                format!(
+                    "Read it with read_session and tell the user how it went: {on_card}. Do not \
+                     message or start the session again unless the user's request needs it."
+                ),
+            )
+        }
+        State::Failed => {
+            let why = clip(&one_line(&record.said), SAID_LISTED);
+            let stopped = if why.is_empty() {
+                format!("Session {id} ({project}) stopped.")
+            } else {
+                format!("Session {id} ({project}) stopped: {why}.")
+            };
+            (
+                stopped,
+                format!(
+                    "Read it with read_session and tell the user what went wrong and what they \
+                     can do next: {on_card}."
+                ),
+            )
+        }
+        State::Waiting => (
+            format!("Session {id} ({project}) needs the user in its window."),
+            format!(
+                "Read it with read_session and tell the user what it is waiting for: {on_card}. \
+                 Never answer a permission it asks for: that is the user's choice."
+            ),
+        ),
+        State::Starting | State::Working => return None,
+    };
+    Some(format!(
+        "[Earshot notice, not a spoken command] {what} {guidance}"
+    ))
 }
 
 /// Brings `record` up to date with `event`. Returns the line to show the user, if any.
@@ -556,7 +631,7 @@ fn screen(tmux: &Path, pane: &str, lines: u64) -> Option<String> {
 }
 
 /// Whether `screen` shows a question of Claude's with numbered choices, where Enter picks one.
-fn asks(screen: &str) -> bool {
+pub fn asks(screen: &str) -> bool {
     screen.lines().any(|line| {
         let line = line.trim_start_matches([' ', '│']);
         line.strip_prefix("❯ ").is_some_and(|rest| {
@@ -710,6 +785,78 @@ mod tests {
         assert!(asks("❯ No, exit\n  Yes, I trust this folder"));
         assert!(!asks("1. one\n2. two\n❯ \n  auto mode on"));
         assert!(!asks("❯ fix the parser"));
+    }
+
+    #[test]
+    fn a_notice_tells_the_director_what_became_of_a_watched_session() {
+        let mut done = record();
+        done.state = State::Done;
+        done.said = "## **Fixed** `parse`\n\nAll tests pass.".into();
+        let text = notice(&done).unwrap();
+        assert!(
+            text.starts_with("[Earshot notice, not a spoken command]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Session tally-1 (tally) finished its turn."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Its last message begins: \"Fixed parse\"."),
+            "{text}"
+        );
+        assert!(
+            text.contains("read_session")
+                && text.contains("report_status")
+                && text.contains("last message"),
+            "{text}"
+        );
+        let mut failed = record();
+        failed.state = State::Failed;
+        failed.said = "overloaded".into();
+        let text = notice(&failed).unwrap();
+        assert!(
+            text.contains("Session tally-1 (tally) stopped: overloaded."),
+            "{text}"
+        );
+        assert!(text.contains("what went wrong"), "{text}");
+        let mut waiting = record();
+        waiting.state = State::Waiting;
+        let text = notice(&waiting).unwrap();
+        assert!(
+            text.contains("Session tally-1 (tally) needs the user in its window."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Never answer a permission it asks for"),
+            "{text}"
+        );
+        // A session at work has nothing to tell the director yet.
+        assert_eq!(notice(&record()), None);
+        take(&mut waiting, &event("UserPromptSubmit"));
+        assert_eq!(notice(&waiting), None);
+    }
+
+    #[test]
+    fn a_notice_is_only_built_for_a_session_that_was_told_about() {
+        let dir = std::env::temp_dir().join(format!("earshot-notice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true).unwrap();
+        assert_eq!(notice_at(&dir, &id), None, "nothing while it starts");
+        let mut r = load(&dir.join(format!("{id}.json"))).unwrap();
+        take(&mut r, &event("UserPromptSubmit"));
+        let mut stop = event("Stop");
+        stop["last_assistant_message"] = "Done.".into();
+        assert!(take(&mut r, &stop).is_some());
+        save(&dir, &r).unwrap();
+        assert!(
+            notice_at(&dir, &id)
+                .unwrap()
+                .contains("Session tally-1 (tally) finished its turn")
+        );
+        assert_eq!(notice_at(&dir, "../tally-1"), None);
+        assert_eq!(notice_at(&dir, "nope-1"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

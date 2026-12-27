@@ -17,6 +17,8 @@ pub struct Config {
     /// Microphone to record from: "built-in" (the default), "default" for the macOS default,
     /// or a device name such as "AirPods".
     pub input_device: String,
+    /// Show the director's tool calls in the capsule while a command runs.
+    pub activity_feed: bool,
     /// Settings for voice commands (hold right Shift).
     pub commands: Commands,
 }
@@ -42,15 +44,25 @@ pub struct Commands {
     pub raycast_roots: Vec<String>,
     /// Spoken alias -> indexed folder name or path.
     pub folders: BTreeMap<String, String>,
-    /// The program and arguments that start Claude, for the voice director and for sessions.
+    /// The program and arguments that start Claude, for sessions and, without a
+    /// `director_command`, for the voice director.
     pub claude_command: Vec<String>,
+    /// The program and arguments that start the voice director; empty means `claude_command`.
+    pub director_command: Vec<String>,
     /// The program and arguments for Pageboy's MCP server, which gives the voice director its
     /// Chrome and web-page tools. Empty turns them off; they are added only if it is installed.
     pub pageboy_command: Vec<String>,
+    /// The program and arguments for cue's MCP server, which gives the voice director its
+    /// computer-use tools for the front window of any app. Empty turns them off; they are added
+    /// only if it is installed.
+    pub cue_command: Vec<String>,
     /// How a Claude session is started: "tmux" (the default) or "ghostty".
     pub claude_launcher: Launcher,
     /// Name of the tmux session the "tmux" launcher puts split panes in.
     pub tmux_session: String,
+    /// When a session the director started finishes, fails or needs the user, wake the director
+    /// to read it and report back.
+    pub watch_sessions: bool,
 }
 
 impl Default for Config {
@@ -60,6 +72,7 @@ impl Default for Config {
             replacements: BTreeMap::new(),
             unload_after_minutes: 5,
             input_device: "built-in".into(),
+            activity_feed: true,
             commands: Commands::default(),
         }
     }
@@ -75,14 +88,26 @@ impl Default for Commands {
             raycast_roots: Vec::new(),
             folders: BTreeMap::new(),
             claude_command: vec!["claude-roost".into()],
+            director_command: Vec::new(),
             pageboy_command: vec!["pageboy".into(), "mcp".into()],
+            cue_command: vec!["cue".into(), "mcp".into()],
             claude_launcher: Launcher::Tmux,
             tmux_session: "claude".into(),
+            watch_sessions: true,
         }
     }
 }
 
 impl Commands {
+    /// The program and arguments that start the voice director.
+    pub fn director(&self) -> &[String] {
+        if self.director_command.is_empty() {
+            &self.claude_command
+        } else {
+            &self.director_command
+        }
+    }
+
     pub fn root_paths(&self) -> Vec<PathBuf> {
         self.roots.iter().map(|root| expand(root)).collect()
     }
@@ -160,9 +185,12 @@ mod tests {
         assert_eq!(config.unload_after(), Some(Duration::from_secs(300)));
         assert_eq!(config.input_device, "built-in");
         assert_eq!(config.commands.claude_command, ["claude-roost"]);
+        assert_eq!(config.commands.director(), ["claude-roost"]);
         assert_eq!(config.commands.pageboy_command, ["pageboy", "mcp"]);
+        assert_eq!(config.commands.cue_command, ["cue", "mcp"]);
         assert_eq!(config.commands.claude_launcher, Launcher::Tmux);
         assert_eq!(config.commands.tmux_session, "claude");
+        assert!(config.commands.watch_sessions);
         assert_eq!(config.commands.roots.len(), 2);
         assert!(config.commands.raycast_roots.is_empty());
         assert_eq!(
@@ -191,9 +219,12 @@ mod tests {
             "[commands]\nroots = [\"/tmp/projects\"]\n\
              raycast_roots = [\"/tmp/raycast\", \"~/scripts/raycast\"]\n\
              claude_command = [\"/opt/bin/claude-roost\", \"--model\", \"glm-5.4\"]\n\
+             director_command = [\"/opt/bin/fast\"]\n\
              pageboy_command = [\"/opt/bin/pageboy\", \"mcp\"]\n\
+             cue_command = [\"/opt/bin/cue\", \"mcp\"]\n\
              claude_launcher = \"ghostty\"\n\
              tmux_session = \"work\"\n\
+             watch_sessions = false\n\
              [commands.folders]\n\"idea lab\" = \"idea-lab\"\n",
         )
         .unwrap();
@@ -208,9 +239,12 @@ mod tests {
         );
         assert_eq!(config.commands.folders["idea lab"], "idea-lab");
         assert_eq!(config.commands.claude_command.len(), 3);
+        assert_eq!(config.commands.director(), ["/opt/bin/fast"]);
         assert_eq!(config.commands.pageboy_command, ["/opt/bin/pageboy", "mcp"]);
+        assert_eq!(config.commands.cue_command, ["/opt/bin/cue", "mcp"]);
         assert_eq!(config.commands.claude_launcher, Launcher::Ghostty);
         assert_eq!(config.commands.tmux_session, "work");
+        assert!(!config.commands.watch_sessions);
     }
 
     #[test]

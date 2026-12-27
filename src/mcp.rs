@@ -249,7 +249,7 @@ fn tools_for(director: bool) -> Value {
     let mut tools = json!([
         {
             "name": "ask_user",
-            "description": "Ask the user a question on the capsule near the bottom of their screen and wait for the answer. Use this whenever you need a decision, a missing detail or confirmation before acting — and not when the request is already clear. Give 1 to 4 short, clear options when the answer is a choice: the user picks one with keys 1-4, or holds right Option and speaks, and can also dismiss the question with Esc. The call returns once the user answers or dismisses it.",
+            "description": "Ask the user a question on the capsule near the bottom of their screen and wait for the answer. Use this whenever you need a decision, a missing detail or confirmation before acting — and not when the request is already clear. Put the context needed to choose in the question text itself. Give 1 to 4 options only when the answer is a choice, each a short label of a few words, under about 40 characters, never a sentence, the one you recommend first: the user picks one with keys 1-4, or holds right Shift and speaks, and can also dismiss the question with Esc. The call returns once the user answers or dismisses it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -257,7 +257,7 @@ fn tools_for(director: bool) -> Value {
                     "options": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Up to 4 short option labels, in the order shown to the user."
+                        "description": "Up to 4 short option labels, a few words each and under about 40 characters, in the order shown to the user, the recommended one first."
                     },
                     "allow_free_text": { "type": "boolean", "description": "Whether a spoken answer that is not one of the options is allowed. Defaults to true." }
                 },

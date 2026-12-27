@@ -176,6 +176,12 @@ fn report(params: Value, context: &Context) -> Result<Value, String> {
         .events
         .send(Event::Report(line))
         .map_err(|_| "Earshot is not receiving events".to_owned())?;
+    // A session the director started has news: wake the director to read it and report back.
+    if let Some(id) = params.get("session").and_then(Value::as_str)
+        && let Some(notice) = sessions::notice_for(id)
+    {
+        context.director.wake(notice);
+    }
     Ok(json!({}))
 }
 
@@ -291,7 +297,13 @@ pub fn hook() {
 fn permission(event: &Value) -> Option<Value> {
     let Some(question) = permission_question(event) else {
         let summary = format!("{} needs you in its window", asker());
-        let _ = request("report", json!({ "summary": summary }));
+        let mut report = json!({ "summary": summary });
+        // A session's own hook tells the director which one, so it can be woken for it too.
+        let session = std::env::var(sessions::SESSION).unwrap_or_default();
+        if !session.is_empty() {
+            report["session"] = Value::String(session);
+        }
+        let _ = request("report", report);
         return None;
     };
     let result = request(

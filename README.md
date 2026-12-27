@@ -5,7 +5,10 @@ cursor of whatever app has the keyboard. Plain dictation never leaves this Mac, 
 pressed. Hold right Shift to give a spoken command to a Claude Roost director (see Voice commands).
 
 - **Hold right Option** to talk for as long as you like; longer holds are transcribed a minute at a
-  time as they go. **Esc** cancels what is still being recorded.
+  time as they go. **Esc** cancels what is still being recorded. Right Option is always plain
+  dictation, even while a reply or a question is on the capsule.
+- **Hold right Shift** to speak to the director: a voice command, or a spoken answer while a
+  question is showing (see [Voice commands](#voice-commands)).
 - Right Option with another modifier or a click already held still works as a modifier and records
   nothing; right Shift is the command key below.
 - **Hold right Shift** to give a voice command instead of dictating (right Option + right Shift also
@@ -63,13 +66,16 @@ key ends the command. Right Shift is passed to the app normally, so a quick Shif
 types its capital.
 
 - Plain right Option dictation is unchanged and stays entirely on this Mac. Only command-mode
-  speech is sent, to the `claude_command` program (by default `claude-roost`): the transcript as the
+  speech is sent, to the `claude_command` program (by default `claude-roost`), or to
+  `director_command` when that is set: the transcript as the
   prompt, plus the folder and Raycast script indexes and Earshot's memory as reference data. The
   director has Claude's shell, file, web and subagent tools and your own MCP servers and settings,
-  plus Earshot's MCP server, launched as `earshot mcp`, and (when Pageboy is installed) Pageboy's
-  browser server, launched as `pageboy mcp`.
+  plus Earshot's MCP server, launched as `earshot mcp`, and, when they are installed, Pageboy's
+  browser server (`pageboy mcp`) and cue's computer-use server (`cue mcp`).
 - **How freely it acts:** it runs in Claude's auto mode as you, with your permissions, and nothing
-  but that mode and its instructions keeps it from a file or command. It is told to go ahead with
+  but that mode and its instructions keeps it from a file or command. With
+  `--dangerously-skip-permissions` in `director_command` there is no auto mode either: steps start
+  without a check, and only its instructions hold it back. It is told to go ahead with
   whatever can be undone, to ask before it deletes, sends, publishes, buys or changes an account
   unless you asked for exactly that, and to ask when a request is unclear.
 - **One conversation:** the director is an ordinary interactive Claude session in a tmux window named
@@ -78,9 +84,12 @@ types its capital.
   afresh with the next one. It runs in an empty folder of its own,
   `~/Library/Application Support/earshot/director`.
 - **Replies:** when the director has something to say, the capsule grows into a card with all of it.
-  A long reply scrolls under the pointer. After 30 seconds the card folds into a compact one-line
-  pill showing the start of the reply; it stays until you press **Esc**, or hold **right
-  Option** or **right Shift** to answer aloud. Only Esc is kept from the app you are in. A short line
+  A long reply scrolls under the pointer. Scrolling down on the capsule folds the card into a
+  compact one-line pill (a long reply scrolls to its top first). The card closes by itself once you
+  have left it alone for 15 seconds, or when you press **Esc**. Resting the pointer on it keeps it
+  up, and leaving starts the 15 seconds over; scrolling or answering it starts them over too;
+  typing elsewhere does not. Hold **right Shift** to answer it aloud; it stays up while
+  you do. Right Option always dictates instead, and leaves the reply up. Only Esc is kept from the app you are in. A short line
   that asks nothing goes away by itself.
 - **Memory:** `memory.json` in `~/Library/Application Support/earshot` keeps notes you ask for
   ("remember that the dashboard is …", "forget that") and counts the apps, sites, projects and
@@ -88,28 +97,48 @@ types its capital.
   director reads the notes and the 25 most used when it starts, so they go to Roost with it. Browser
   history is never read. Edit or delete the file as you like while Earshot is not running.
 - **Asking you things:** the director (or a Claude session it started) can call Earshot's
-  `ask_user` tool with a question and up to four short options. The capsule expands into a question
-  card, and you answer either by pressing **1–4** (or moving with the arrow keys and pressing
-  Enter), by holding **right Option** to record a spoken answer (the card shows the dictation bars), or by pressing **Esc** to dismiss
-  it. A spoken answer is transcribed locally and returned to the asking session as text. Questions
+  `ask_user` tool with a question and up to four short options, each a label of a few words (under
+  about 40 characters) with the context in the question text; long labels wrap onto more lines in
+  the card. The capsule expands into a question card, and you answer either by pressing **1–4** (or moving with the arrow keys and pressing
+  Enter), by holding **right Shift** to record a spoken answer (the card shows the dictation bars), by pressing **Esc** to dismiss
+  it, or by scrolling down on the card. A spoken answer is transcribed locally and returned to the asking session as text. Questions
   from several sessions queue and show one at a time; each answer goes back to the session that
-  asked. Right Shift while a question is showing dismisses it and starts a new command. Both the
+  asked. Right Shift while a question is showing answers it by voice; right Option always
+  dictates plain text, even while a question is showing. Both the
   director and its sessions are encouraged to ask, and Claude's own `AskUserQuestion` is off for
   them, so no question waits in a window you do not see. When one needs a permission, the capsule
   asks that too, with **Allow once** and **Deny**; one too long to show whole, or a file change, is
   left to its window and a report says so.
-- **Token count:** while the director works, the pill shows the tokens it has written so far, read
-  from Claude's own status line in its window.
-- **Following its sessions:** a session the director started tells Earshot through its hooks when it
-  finishes, fails or needs you, and a report shows it. Ask "how are the sessions doing" or "tell the
-  tally session to run the tests": the director has `list_sessions`, `read_session` and
-  `message_session`. It also sees any other Claude in tmux, by its screen only. What each session
-  was asked and said last is kept in `sessions` in `~/Library/Application Support/earshot` until a
-  day after it closes.
+- **Activity feed:** a command that is still at work about a second after its first step opens three
+  rows below the status: the director's latest tool calls and what they work on, such as
+  `Read ~/dev/app.rs` or `Bash git status`, in three columns: the tool, coloured by kind,
+  what it works on, and on the right how long it has taken. The time counts up while the call is at
+  work, and stops and dims when it is done; a row whose call failed turns red. The rows line up with
+  the status text and make way for your voice, a question or a reply. Scrolling down on the pill
+  folds the rows back to the single line for the rest of the command. Set `activity_feed = false` in the config to keep the single line.
+- **Token count:** while the director works, the pill keeps its status text on the left and shows
+  the number of tokens it has written so far on the right, read from Claude's own status line in
+  its window. The digits roll on every reading, unless macOS is set to reduce motion.
+- **When the network is down:** if Claude cannot reach its server, the pill says it is trying again,
+  and after some ten seconds the command ends with a message that says whether this Mac is offline or
+  the server cannot be reached. Claude is stopped too, so it does not carry the command out later.
+- **Following its sessions:** Earshot watches every session the director starts. A session tells
+  Earshot through its hooks when it finishes its turn, fails or needs you in its window, and a
+  report shows it. Earshot then wakes the director with a notice naming the session, typed into
+  its window (or into a fresh session if it has rested, or shows a question), so it reads the
+  session and reports back to you: as a short report line, or on the reply card when there is more
+  to say. A notice waits while a voice command is under way and goes in as the next turn. Nothing
+  extra runs for this: the hooks are the monitor. Set `watch_sessions = false` under `[commands]`
+  to turn the notices off; the session's own report still shows. Ask "how are the sessions doing"
+  or "tell the tally session to run the tests": the director has `list_sessions`, `read_session`
+  and `message_session`. It also sees any other Claude in tmux, by its screen only. What each
+  session was asked and said last is kept in `sessions` in `~/Library/Application Support/earshot`
+  until a day after it closes.
 - **Telling you what it did:** after each action the director calls `report_status` with one short
   line. A small circle appears below the pill, with a ring that runs out over 15 seconds. Point at
-  the circle to hold the ring and read the line; click it to dismiss it. Several reports stand in a
-  row. The call does not wait for you, and nothing takes the keyboard away from the app you are in.
+  the circle to hold the ring and read the line; click it to dismiss it (a queued command's circle
+  sends that command now instead). Several reports stand in a row. The call does not wait for you,
+  and nothing takes the keyboard away from the app you are in.
 - **Start Claude on a task:** "start Claude Roost in earshot to fix the parser", or just a task in a
   named project, starts an interactive `claude-roost "fix the parser"` session in
   `~/Documents/05-dev/earshot`, which you can watch, steer and close yourself. Ask for a background
@@ -138,6 +167,19 @@ types its capital.
   the Chrome instructions are left out of the director's prompt. Anything read from a page is
   treated as untrusted, and the director asks before anything that submits, sends, deletes or
   changes an account.
+- **Any app's front window (cue):** when [cue](https://github.com/harrychangtw/cue), a
+  computer-use harness for the whole Mac, is installed (its `cue` program on `PATH`, or a
+  `cue_command` in the config), the director also gets cue's tools: `read_screen` (a short
+  numbered menu of what can be pressed, typed in, chosen or scrolled in the front window for a
+  goal), `act` (steps by menu number: press, type, choose, scroll) and `look` (a picture of the
+  front window, only when the menu is not enough or you ask what something looks like). That lets
+  a spoken command read or work a desktop app, dialog or settings window that has no tool of its
+  own. cue is optional: without it the instructions for it are left out of the director's prompt,
+  and `cue_command = []` turns them off. Screen text and cue's answers are treated as untrusted,
+  the director asks before anything that submits, sends, deletes or changes an account, and it
+  reads the screen again before acting if the screen may have changed. cue needs Accessibility
+  (`read_screen`, `act`) and Screen Recording (`look`), granted to the app that launches it;
+  `cue doctor` checks them.
 - **Full screen an app:** brings the named app to the front and toggles full screen with the
   standard Control-Command-F shortcut, after opening or navigating it. This needs the Automation
   permission above.
@@ -158,9 +200,16 @@ types its capital.
   no clear action or fails, the folder or script is not a unique match, or the arguments are
   unusable (including an argument or Claude task that starts with `-`), nothing is run and nothing
   is typed; the pill shows a short note instead.
-- If another recording starts before a command finishes, the director is interrupted and its questions
-  are dismissed rather than acting over the newer recording. Questions from child sessions are
-  kept and show once the recording ends.
+- **Talking while a command runs** does not stop it. The pill grows a second row: what the director
+  is doing stays on the first, and your voice goes on the second. Dictation is typed as usual.
+  Another command is typed into the director's window at once, where Claude Code queues it like any
+  message you send while it works: it goes into the turn under way at the next step, or becomes the
+  next turn. A report beside the pill says it was queued; click that report to send the queued
+  message now instead of waiting. If the window is showing a question of Claude's, the command
+  waits until that is answered.
+- **To stop a command**, hold right Shift and say just "stop", "cancel" or "never mind" (or press Esc
+  in the director's window). That drops the queued commands too.
+- A question or reply that arrives while you are talking shows once the recording is over.
 - The folder index is scanned from `~/Documents/05-dev` and `~/Documents/03-cerulean` (up to one
   level of nesting, skipping `*-wt` and hidden folders) for folders with `.git`, `CLAUDE.md`,
   `AGENTS.md` or `README.md`; the docs supply one-line descriptions, and a root that is itself a
@@ -180,7 +229,8 @@ Earshot listens for the bridge on a Unix socket at
 `~/Library/Application Support/earshot/earshot.sock` (line-delimited JSON), and writes the MCP
 configuration that points at itself to
 `~/Library/Application Support/earshot/earshot-mcp.json`. The director gets its own
-`director-mcp.json` beside it, which also lists Pageboy's server when it is found, and
+`director-mcp.json` beside it, which also lists Pageboy's and cue's servers when they are found,
+and
 `session-settings.json` holds the hooks of the sessions it starts. `earshot mcp` is
 that MCP server on stdio; it can also be added to any other Claude session's `--mcp-config` to let
 it ask or act through Earshot.
