@@ -123,8 +123,10 @@ to the app normally, so a quick Shift + letter still types its capital.
   to three levels deep for Raycast script commands; set `raycast_roots` to narrow or change that.
   Both indexes are scanned in the background when the command key goes down and refreshed once
   they are five minutes old.
-- The pill shows the chain in plain words: `Command` while listening, then `Transcribing…`,
-  `Thinking…`, one line per action such as `Starting Claude in earshot…`, and the usual landing.
+- While a command is dictated the pill plays the same waveform animation as dictation; each bar
+  stays white at its centre and fades to a light blue at its top and bottom tips. After release it
+  shows the chain in plain words: `Transcribing…`, `Thinking…`, one line per action such as
+  `Starting Claude in earshot…`, and the usual landing.
 - **Esc** cancels; a third key or click while you talk interrupts and copies the transcript to the
   clipboard, without running a command.
 

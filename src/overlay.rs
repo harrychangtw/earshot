@@ -203,10 +203,21 @@ impl Overlay {
                     _ => self.start_exit(Instant::now()),
                 }
             }
-            Status::Listening => {
+            Status::Listening | Status::CommandListening => {
+                let command = matches!(status, Status::CommandListening);
+                // Upgrading a dictation to a command keeps the unfold already under way.
+                let already = self.panel.isVisible()
+                    && !self.bars_hidden
+                    && !self.waveform.layer.isHidden()
+                    && matches!(self.anim, Anim::Enter { .. } | Anim::Still);
                 self.restore_capsule();
-                self.waveform.clear();
+                self.waveform.set_command(command);
                 self.label.setHidden(true);
+                if already {
+                    self.start_timer();
+                    return;
+                }
+                self.waveform.clear();
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
                 self.waveform.layer.setHidden(false);
@@ -220,9 +231,6 @@ impl Overlay {
                     .frame(motion::BLOB, motion::enter_reveal(0.0), true);
                 self.start_motion_timer();
                 self.start_timer();
-            }
-            Status::CommandListening => {
-                self.present_progress("Command");
             }
             Status::Progress(text) => {
                 self.present_progress(text);

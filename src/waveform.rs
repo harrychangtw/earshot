@@ -1,12 +1,14 @@
 //! The moving bars that show the microphone's level: newest on the right, dots when quiet.
-//! The bars shrink and fade toward the capsule's ends, so the row reads as curving away.
+//! The bars shrink and fade toward the capsule's ends, so the row reads as curving away. In
+//! command mode each bar fades from white at its centre to a light blue at its tips.
 
 use crate::audio::rms_to_height;
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2_app_kit::NSColor;
 use objc2_core_foundation::CGPoint;
-use objc2_foundation::{NSPoint, NSRect, NSSize};
-use objc2_quartz_core::{CALayer, CATransaction};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
+use objc2_quartz_core::{CAGradientLayer, CALayer, CATransaction};
 use std::cell::Cell;
 use std::collections::VecDeque;
 
@@ -29,6 +31,31 @@ pub const CAPSULE_WIDTH: f64 = WIDTH + 2.0 * WAVE_PADDING;
 
 /// The row of bars, without its padding.
 pub const WIDTH: f64 = (BARS - 1) as f64 * PITCH + BAR_WIDTH;
+
+/// Colours from one end of a bar to the other: white in the middle, light blue at the tips in
+/// command mode, and plain white in dictation.
+const WHITE: (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 1.0);
+const COMMAND_TIP: (f64, f64, f64, f64) = (0.62, 0.82, 1.0, 1.0);
+
+fn bar_palette(command: bool) -> [(f64, f64, f64, f64); 3] {
+    if command {
+        [COMMAND_TIP, WHITE, COMMAND_TIP]
+    } else {
+        [WHITE; 3]
+    }
+}
+
+/// The gradient colours for the bars, at their evenly spaced locations: tip, centre, tip.
+fn bar_colors(command: bool) -> Retained<NSArray> {
+    let colors = bar_palette(command).map(|(r, g, b, a)| {
+        NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).CGColor()
+    });
+    let objects = colors.each_ref().map(|color| {
+        // SAFETY: CGColor is a CoreFoundation object stored in an NSArray as a bridged object.
+        unsafe { &*(&**color as *const _ as *const AnyObject) }
+    });
+    NSArray::from_slice(&objects)
+}
 
 /// Where bar `bar` rests, from the left of the capsule: on the waveform's line.
 pub fn rest_x(bar: usize) -> f64 {
@@ -64,7 +91,7 @@ pub fn edge_taper(bar: usize, width: f64) -> f64 {
 
 pub struct Waveform {
     pub layer: Retained<CALayer>,
-    bars: Vec<Retained<CALayer>>,
+    bars: Vec<Retained<CAGradientLayer>>,
     /// The bars' line, from the top of the capsule.
     middle: f64,
     /// Heights from 0 to 1, oldest first.
@@ -90,11 +117,17 @@ impl Waveform {
             NSSize::new(CAPSULE_WIDTH, 2.0 * middle),
         ));
         layer.setPosition(NSPoint::new(CAPSULE_WIDTH / 2.0, middle));
+        let colors = bar_colors(false);
         let bars = (0..BARS)
             .map(|i| {
-                let bar = CALayer::new();
-                bar.setBackgroundColor(Some(&white));
+                let bar = CAGradientLayer::layer();
+                // White at the centre, colour at both ends of the bar.
+                bar.setStartPoint(CGPoint::new(0.5, 0.0));
+                bar.setEndPoint(CGPoint::new(0.5, 1.0));
+                // SAFETY: `colors` holds CGColors, which is what the gradient expects.
+                unsafe { bar.setColors(Some(&colors)) };
                 bar.setCornerRadius(BAR_WIDTH / 2.0);
+                bar.setMasksToBounds(true);
                 bar.setOpacity(visible_opacity(i, CAPSULE_WIDTH) as f32);
                 bar.setPosition(NSPoint::new(rest_x(i), middle));
                 layer.addSublayer(&bar);
@@ -174,6 +207,18 @@ impl Waveform {
         CATransaction::commit();
     }
 
+    /// Gives the bars their command-mode tips, or plain white ones for dictation.
+    pub fn set_command(&mut self, command: bool) {
+        let colors = bar_colors(command);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        for bar in &self.bars {
+            // SAFETY: `colors` holds CGColors, which is what the gradient expects.
+            unsafe { bar.setColors(Some(&colors)) };
+        }
+        CATransaction::commit();
+    }
+
     /// Moves everything one bar to the left and adds the level `rms`.
     pub fn push(&mut self, rms: f32) {
         self.heights.pop_front();
@@ -198,6 +243,17 @@ impl Waveform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_bars_are_white_at_the_centre_and_light_blue_at_the_tips() {
+        let plain = bar_palette(false);
+        assert_eq!(plain, [WHITE; 3]);
+        let command = bar_palette(true);
+        assert_eq!(command[1], WHITE);
+        assert_eq!(command[0], command[2]);
+        let (r, g, b, _) = command[0];
+        assert!(b > g && g > r && r < 1.0);
+    }
 
     #[test]
     fn the_ends_fade_alike() {

@@ -102,7 +102,7 @@ impl Problem {
 pub enum Status {
     Idle,
     Listening,
-    /// Listening for a spoken command: the pill says so instead of showing bars.
+    /// Listening for a spoken command: the same animated pill as dictation, with light blue bar tips.
     CommandListening,
     Writing,
     /// A command's current stage: "Transcribing…", "Thinking…", an action description.
