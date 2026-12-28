@@ -185,7 +185,10 @@ types its capital.
   the server cannot be reached. Claude is stopped too, so it does not carry the command out later.
 - **Following its sessions:** Huss watches every session the director starts. Each one gets a
   lasting dot below the pill: working from the moment it is launched, then needing you, done or
-  failed from its record. Clicking the dot dismisses it. A session tells
+  failed from its record. Clicking a working dot brings the session's tmux window to the
+  front; if the session is over, the dot says that it is no longer running and leaves. Clicking any
+  other dot dismisses it. A dot whose session was stopped, or whose record is gone, also ends by
+  itself within about half a minute, or a minute and a half if nothing said it stopped. A session tells
   Huss through its hooks when it finishes its turn, fails or needs you in its window; the dot
   changes instead of a second report circle. Huss then wakes the director with a notice naming the session, typed into
   its window (or into a fresh session if it has rested, or shows a question), so it reads the

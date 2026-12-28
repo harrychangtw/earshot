@@ -10,6 +10,7 @@ use crate::reports::DotState;
 use crate::session::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::sync::Mutex;
@@ -86,6 +87,8 @@ const MAX_LINES: u64 = 400;
 
 /// When this run of Huss opened, so records from an earlier run are marked ended silently.
 static RUN_STARTED: AtomicU64 = AtomicU64::new(0);
+/// The sessions whose dot on the capsule says that they are at work or need the user.
+static DOTTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Keeps the timer and `list_sessions` from reaping the same session twice.
 static CHECK: Mutex<()> = Mutex::new(());
 
@@ -323,32 +326,95 @@ fn state_at(dir: &Path, id: &str) -> Option<DotState> {
 
 /// Brings session `id`'s tmux window and pane to the front, or says why not. A session opened in
 /// a terminal of its own, not in tmux, has no window to show and does nothing.
-pub fn show(id: &str) -> Result<(), String> {
-    let Some(record) = tmux_record(&folder(), id)? else {
-        return Ok(());
-    };
-    let tmux = resolve_program("tmux")?;
-    let panes = panes(&tmux).ok_or("tmux did not answer")?;
-    let pane = show_pane(&record, &panes)?;
-    director::bring(&tmux, &pane)
+pub fn show(id: &str) -> Result<(), Unshown> {
+    let tmux = resolve_program("tmux").map_err(Unshown::Failed)?;
+    let panes = panes(&tmux);
+    match pane_to_show(&folder(), id, panes.as_deref(), now())? {
+        Some(pane) => director::bring(&tmux, &pane).map_err(Unshown::Failed),
+        None => Ok(()),
+    }
 }
 
-/// Session `id`'s record from `dir`, when it has a tmux window to show. `Err` when `id` names no
-/// session.
-fn tmux_record(dir: &Path, id: &str) -> Result<Option<Record>, String> {
+/// Why a session's window did not come up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unshown {
+    /// The session is over: there is no window to show any more.
+    Gone,
+    Failed(String),
+}
+
+/// What is said of session `id` once it is found to be over.
+pub fn gone_line(id: &str) -> String {
+    format!("{id} is no longer running")
+}
+
+/// The pane to bring up for session `id`: by its record in `dir`, or by its mark alone when the
+/// record is gone. `None` when it runs outside tmux. Without `panes` tmux did not answer.
+fn pane_to_show(
+    dir: &Path,
+    id: &str,
+    panes: Option<&[Pane]>,
+    now: u64,
+) -> Result<Option<String>, Unshown> {
     // The id names a file.
     if id.is_empty() || id.contains(['/', '.']) {
-        return Err("no such session".into());
+        return Err(Unshown::Failed("no such session".into()));
     }
-    let record = load(&dir.join(format!("{id}.json"))).ok_or_else(|| format!("no session {id}"))?;
-    Ok((record.tmux || !record.pane.is_empty()).then_some(record))
+    let Some(record) = load(&dir.join(format!("{id}.json"))) else {
+        return panes
+            .and_then(|panes| panes.iter().find(|pane| pane.session == id))
+            .map(|pane| Some(pane.pane.clone()))
+            .ok_or(Unshown::Gone);
+    };
+    if !record.tmux && record.pane.is_empty() {
+        return if record.ended {
+            Err(Unshown::Gone)
+        } else {
+            Ok(None)
+        };
+    }
+    let panes = panes.ok_or_else(|| Unshown::Failed("tmux did not answer".into()))?;
+    match pane_of(&record, panes) {
+        Some(pane) => Ok(Some(pane.pane.clone())),
+        None if opening(&record, now) => {
+            Err(Unshown::Failed(format!("{id}'s window is still opening")))
+        }
+        None => Err(Unshown::Gone),
+    }
 }
 
-/// The tmux pane of `record` among `panes`, or `Err` when its window is gone.
-fn show_pane(record: &Record, panes: &[Pane]) -> Result<String, String> {
-    pane_of(record, panes)
-        .map(|pane| pane.pane.clone())
-        .ok_or_else(|| format!("{}'s window is gone", record.id))
+/// Whether `record` was noted so recently that its pane may not be there yet.
+fn opening(record: &Record, now: u64) -> bool {
+    !record.ended && record.pane.is_empty() && now.saturating_sub(record.updated) < GRACE
+}
+
+/// Notes that session `id`'s dot now shows `state`, so that [`check`] can end one whose session is
+/// gone without a word.
+pub fn dotted(id: &str, state: DotState) {
+    let mut dotted = DOTTED.lock().unwrap_or_else(|e| e.into_inner());
+    if state.counts_down() {
+        dotted.remove(id);
+    } else {
+        dotted.insert(id.to_owned());
+    }
+}
+
+/// Those of the sessions `dotted` that are over: stopped, or closed, with or without their record.
+fn gone(dir: &Path, dotted: &BTreeSet<String>, panes: &[Pane], now: u64) -> Vec<String> {
+    dotted
+        .iter()
+        .filter(|id| match load(&dir.join(format!("{id}.json"))) {
+            None => !panes.iter().any(|pane| pane.session == **id),
+            Some(record) if has_pane(&record, panes) => false,
+            Some(record) if record.ended => true,
+            Some(record) => {
+                record.tmux
+                    && now.saturating_sub(record.updated) >= GRACE
+                    && !transcript_fresh(&record, now)
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 /// The notice typed into the director's window when session `id` has news for the user, from the
@@ -450,11 +516,13 @@ fn has_pane(record: &Record, panes: &[Pane]) -> bool {
     pane_of(record, panes).is_some()
 }
 
-/// The pane session `record` runs in, by its mark or by the pane noted at launch.
+/// The pane session `record` runs in, by its mark or by the pane noted at launch. An id is used
+/// again once its record is gone, so two panes may have the same mark: the one noted counts.
 fn pane_of<'a>(record: &Record, panes: &'a [Pane]) -> Option<&'a Pane> {
     panes
         .iter()
-        .find(|pane| pane.session == record.id)
+        .find(|pane| pane.session == record.id && pane.pane == record.pane)
+        .or_else(|| panes.iter().find(|pane| pane.session == record.id))
         .or_else(|| {
             panes
                 .iter()
@@ -540,14 +608,16 @@ fn any_open(dir: &Path, now: u64) -> bool {
 
 /// Checks for sessions that closed without their hooks reporting, and wakes the director once with
 /// a notice about each, only while a session is open. Each session ended here also has its dot
-/// ended: it closed without reporting, so it failed.
+/// ended: it closed without reporting, so it failed. So has the dot of one that was stopped, or
+/// whose record is gone.
 pub fn check(director: &director::Link, events: &Sender<Event>) {
     let _guard = CHECK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = folder();
     let now = now();
-    if !any_open(&dir, now) {
+    let dotted = DOTTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if dotted.is_empty() && !any_open(&dir, now) {
         return;
     }
     let Ok(tmux) = resolve_program("tmux") else {
@@ -560,6 +630,16 @@ pub fn check(director: &director::Link, events: &Sender<Event>) {
     let started = RUN_STARTED.load(Ordering::SeqCst);
     let since = if started == 0 { now } else { started };
     let (ended, notices) = reap(&dir, &panes, since, now);
+    // What `reap` ended has its own line.
+    let mut gone = gone(&dir, &dotted, &panes, now);
+    gone.retain(|id| !ended.contains(id));
+    for id in gone {
+        let _ = events.send(Event::SessionDot {
+            line: gone_line(&id),
+            id,
+            state: DotState::Failed,
+        });
+    }
     for id in ended {
         let _ = events.send(Event::SessionDot {
             id: id.clone(),
@@ -1097,19 +1177,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let r = record();
         save(&dir, &r).unwrap();
-        let panes = [pane("%4", "tally-1")];
-        let found = tmux_record(&dir, "tally-1").unwrap().unwrap();
-        assert_eq!(show_pane(&found, &panes), Ok("%4".into()));
-        assert_eq!(show_pane(&found, &[]).unwrap_err(), "tally-1's window is gone");
-        assert_eq!(tmux_record(&dir, "missing-1").unwrap_err(), "no session missing-1");
-        assert!(tmux_record(&dir, "../tally-1").is_err());
+        let panes = [pane("%4", "tally-1"), pane("%5", "lost-1")];
+        let show = |id: &str, panes| pane_to_show(&dir, id, panes, now());
+        assert_eq!(show("tally-1", Some(&panes)), Ok(Some("%4".into())));
+        assert_eq!(
+            show("tally-1", None),
+            Err(Unshown::Failed("tmux did not answer".into()))
+        );
+        // Just started, it has no pane yet; once it had one, or some time later, it is over.
+        assert!(matches!(show("tally-1", Some(&[])), Err(Unshown::Failed(_))));
+        let later = now() + GRACE + 1;
+        assert_eq!(
+            pane_to_show(&dir, "tally-1", Some(&[]), later),
+            Err(Unshown::Gone)
+        );
+        set_pane(&dir, "tally-1", "%4");
+        assert_eq!(show("tally-1", Some(&[])), Err(Unshown::Gone));
+        // An older session with the same id does not take its place.
+        let twins = [pane("%3", "tally-1"), pane("%4", "tally-1")];
+        assert_eq!(show("tally-1", Some(&twins)), Ok(Some("%4".into())));
+        // Without a record its mark still finds it, and otherwise it is over.
+        assert_eq!(show("lost-1", Some(&panes)), Ok(Some("%5".into())));
+        assert_eq!(show("missing-1", Some(&panes)), Err(Unshown::Gone));
+        assert_eq!(show("missing-1", None), Err(Unshown::Gone));
+        assert!(matches!(show("../tally-1", None), Err(Unshown::Failed(_))));
         // One opened in a terminal of its own, not in tmux, has nothing to show.
         let mut own = record();
         own.id = "tally-2".into();
         own.tmux = false;
         save(&dir, &own).unwrap();
-        assert_eq!(tmux_record(&dir, "tally-2").unwrap(), None);
+        assert_eq!(show("tally-2", Some(&panes)), Ok(None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_dot_of_a_session_that_is_gone_ends_however_it_went() {
+        let dir = std::env::temp_dir().join(format!("huss-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let put = |id: &str, change: fn(&mut Record)| {
+            let mut r = record();
+            r.id = id.into();
+            change(&mut r);
+            save(&dir, &r).unwrap();
+        };
+        put("live-1", |_| {});
+        put("fresh-1", |_| {});
+        put("stopped-1", |r| r.ended = true);
+        put("asking-1", |r| {
+            r.state = State::Waiting;
+            r.updated -= GRACE + 1;
+        });
+        put("window-1", |r| {
+            r.tmux = false;
+            r.updated -= GRACE + 1;
+        });
+        let dotted: BTreeSet<String> = [
+            "live-1", "fresh-1", "stopped-1", "asking-1", "window-1", "deleted-1", "marked-1",
+        ]
+        .map(String::from)
+        .into();
+        let panes = [pane("%1", "live-1"), pane("%2", "marked-1")];
+        // Its record deleted, stopped, or its window closed while it waited for the user.
+        assert_eq!(
+            gone(&dir, &dotted, &panes, now()),
+            ["asking-1", "deleted-1", "stopped-1"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dot_is_followed_until_it_ends() {
+        let followed = || DOTTED.lock().unwrap().contains("followed-1");
+        dotted("followed-1", DotState::Working);
+        assert!(followed());
+        dotted("followed-1", DotState::NeedsYou);
+        assert!(followed());
+        dotted("followed-1", DotState::Failed);
+        assert!(!followed());
     }
 
     #[test]

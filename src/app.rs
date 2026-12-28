@@ -16,7 +16,7 @@ use crate::menu::Menu;
 use crate::overlay::{self, Fold, Hooks, Overlay};
 use crate::reports::{self, Reports};
 use crate::session::{Event, Finished, Problem, Session, Stage, Status, Task, Voice};
-use crate::sessions;
+use crate::sessions::{self, Unshown};
 use crate::tap::CardKeys;
 use crate::writer::{Job, spawn};
 use crate::{ipc, microphone, model, place, tap};
@@ -319,6 +319,14 @@ fn send_queued_now() {
     }
 }
 
+/// Shows or updates session `id`'s dot, from any thread.
+fn set_session_dot(id: &str, state: reports::DotState, line: &str) {
+    sessions::dotted(id, state);
+    let key = format!("session:{id}");
+    let line = line.to_owned();
+    DispatchQueue::main().exec_async(move || with_reports(|r| r.dot(&key, state, &line)));
+}
+
 /// Brings the tmux window of the item a working dot stands for to the front, from the main thread
 /// when the dot is clicked. A command's dot is the director's window, a session's its own pane;
 /// the Mac operator works outside tmux, so its dot has none to show.
@@ -330,7 +338,16 @@ fn show_working(key: &str) {
             let shown = if key.starts_with("command:") {
                 crate::director::show()
             } else if let Some(id) = key.strip_prefix("session:") {
-                crate::sessions::show(id)
+                match crate::sessions::show(id) {
+                    Ok(()) => Ok(()),
+                    Err(Unshown::Failed(why)) => Err(why),
+                    // Its dot says so, and leaves.
+                    Err(Unshown::Gone) => {
+                        let line = crate::sessions::gone_line(id);
+                        set_session_dot(id, reports::DotState::Failed, &line);
+                        Ok(())
+                    }
+                }
             } else {
                 Ok(())
             };
@@ -762,9 +779,7 @@ impl Stage for Mac {
     }
 
     fn session_dot(&mut self, id: &str, state: reports::DotState, line: &str) {
-        let key = format!("session:{id}");
-        let line = line.to_owned();
-        DispatchQueue::main().exec_async(move || with_reports(|r| r.dot(&key, state, &line)));
+        set_session_dot(id, state, line);
     }
 
     fn operator_dot(&mut self, id: u64, state: reports::DotState, line: &str) {
