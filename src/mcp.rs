@@ -1,10 +1,11 @@
-//! `earshot mcp`: a small MCP server on stdio that gives Claude sessions Earshot's tools — asking
-//! the user a question on the capsule, reporting what was done and running Earshot's fixed actions.
+//! `huss mcp`: a small MCP server on stdio that gives Claude sessions Huss's tools — asking
+//! the user a question on the capsule, reporting what was done and running Huss's fixed actions.
 //! The director alone also gets tools for the sessions it started, run directly (see `sessions`).
 //! Every other tool call is a request over the local socket to the running app.
 
 use crate::ipc;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +13,8 @@ use std::sync::{Arc, Mutex};
 pub fn serve() -> Result<(), String> {
     let stdout = Arc::new(Mutex::new(std::io::stdout()));
     let stdin = std::io::stdin();
+    // The calls under way, by id, so that Claude can call one off.
+    let calls: Arc<Mutex<HashMap<String, Arc<ipc::Cancel>>>> = Arc::default();
     for line in stdin.lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() {
@@ -25,6 +28,14 @@ pub fn serve() -> Result<(), String> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        if method == "notifications/cancelled" {
+            // The user went on without the answer, so its question leaves the capsule.
+            let call = &message["params"]["requestId"];
+            if let Some(cancel) = calls.lock().unwrap().get(&call.to_string()) {
+                cancel.cancel();
+            }
+            continue;
+        }
         // Notifications have no id and get no answer.
         let Some(id) = message.get("id").cloned() else {
             continue;
@@ -44,7 +55,7 @@ pub fn serve() -> Result<(), String> {
                         "result": {
                             "protocolVersion": version,
                             "capabilities": { "tools": {} },
-                            "serverInfo": { "name": "earshot", "version": env!("CARGO_PKG_VERSION") }
+                            "serverInfo": { "name": "huss", "version": env!("CARGO_PKG_VERSION") }
                         }
                     }),
                 );
@@ -62,12 +73,20 @@ pub fn serve() -> Result<(), String> {
             }
             "tools/call" => {
                 let stdout = stdout.clone();
+                let cancel = Arc::new(ipc::Cancel::default());
+                let calls = calls.clone();
+                calls.lock().unwrap().insert(id.to_string(), cancel.clone());
                 // A call may block on the user for as long as they take; other calls (or a
                 // cancel notification) still arrive on stdin meanwhile.
                 let _ = std::thread::Builder::new()
-                    .name("earshot-mcp-call".into())
+                    .name("huss-mcp-call".into())
                     .spawn(move || {
-                        let reply = match call(&params) {
+                        let result = call(&params, &cancel);
+                        calls.lock().unwrap().remove(&id.to_string());
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        let reply = match result {
                             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                             Err((code, message)) => json!({
                                 "jsonrpc": "2.0",
@@ -91,7 +110,7 @@ pub fn serve() -> Result<(), String> {
     Ok(())
 }
 
-/// Tells Earshot that its director has its tools now, so its first command can go in.
+/// Tells Huss that its director has its tools now, so its first command can go in.
 fn tell_ready() {
     let director = ipc::director_token();
     if director.is_empty() {
@@ -113,7 +132,7 @@ fn write(stdout: &Arc<Mutex<std::io::Stdout>>, value: &Value) {
 
 type RpcResult = Result<Value, (i64, String)>;
 
-fn call(params: &Value) -> RpcResult {
+fn call(params: &Value, cancel: &ipc::Cancel) -> RpcResult {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -123,10 +142,13 @@ fn call(params: &Value) -> RpcResult {
         .cloned()
         .unwrap_or_else(|| json!({}));
     if name == "ask_user" {
-        return Ok(text_result(ask(&arguments)));
+        return Ok(text_result(ask(&arguments, cancel)));
     }
     if name == "report_status" {
         return Ok(text_result(report(&arguments)));
+    }
+    if name == "answer_command" {
+        return Ok(text_result(answer_command(&arguments)));
     }
     if crate::sessions::NAMES.contains(&name) {
         return Ok(text_result(session_tool(name, &arguments)));
@@ -153,7 +175,7 @@ fn call(params: &Value) -> RpcResult {
 }
 
 /// Asks the user on the capsule and waits for the answer.
-fn ask(arguments: &Value) -> Result<String, String> {
+fn ask(arguments: &Value, cancel: &ipc::Cancel) -> Result<String, String> {
     let question = arguments
         .get("question")
         .and_then(Value::as_str)
@@ -177,8 +199,7 @@ fn ask(arguments: &Value) -> Result<String, String> {
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let director = ipc::director_token();
-    let result = ipc::request(
-        "ask",
+    let result = ipc::request_ask(
         json!({
             "source": ipc::asker(),
             "question": question,
@@ -186,6 +207,8 @@ fn ask(arguments: &Value) -> Result<String, String> {
             "allow_free_text": allow_free_text,
             "director": director
         }),
+        true,
+        cancel,
     )?;
     let answer = ipc::answer_of(&result)?;
     Ok(answer.describe())
@@ -201,6 +224,31 @@ fn report(arguments: &Value) -> Result<String, String> {
     Ok("Reported.".into())
 }
 
+/// Ends a queued command's dot with its own answer, for the director only.
+fn answer_command(arguments: &Value) -> Result<String, String> {
+    let director = ipc::director_token();
+    if director.is_empty() {
+        return Err("only Huss's director can answer a command".into());
+    }
+    let command = arguments
+        .get("command")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+        .ok_or_else(|| "command is required".to_owned())?;
+    let answer = arguments
+        .get("answer")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "answer is required".to_owned())?;
+    ipc::request(
+        "answer_command",
+        json!({ "command": command, "answer": answer, "director": director }),
+    )?;
+    Ok("Answered.".into())
+}
+
 /// Runs a tool that reads or steers other sessions, for the director only: the sessions it starts
 /// have no director token.
 fn session_tool(name: &str, arguments: &Value) -> Result<String, String> {
@@ -209,7 +257,7 @@ fn session_tool(name: &str, arguments: &Value) -> Result<String, String> {
 
 fn session_tool_for(name: &str, arguments: &Value, director: bool) -> Result<String, String> {
     if !director {
-        return Err("only Earshot's director can reach other sessions".into());
+        return Err("only Huss's director can reach other sessions".into());
     }
     crate::sessions::call(name, arguments)
 }
@@ -224,7 +272,7 @@ fn text_result(result: Result<String, String>) -> Value {
     }
 }
 
-fn action_tools() -> [&'static str; 9] {
+fn action_tools() -> [&'static str; 10] {
     [
         "remember",
         "forget",
@@ -235,25 +283,47 @@ fn action_tools() -> [&'static str; 9] {
         "search_ai_mode",
         "run_raycast_script",
         "start_claude_session",
+        "operate_mac",
     ]
 }
 
-/// The tools offered to this session: the tools for other sessions are added only for the
-/// director, which has a director token.
+/// The tools offered to this session: the tools for other sessions and the Mac operator are
+/// added only for the director, which has a director token.
 fn tools() -> Value {
     let director = !ipc::director_token().is_empty();
-    tools_for(director)
+    let operator = director && operator_available();
+    tools_for(director, operator)
 }
 
-fn tools_for(director: bool) -> Value {
+/// Whether the caddy operator is installed, so the director gets its tool and text.
+fn operator_available() -> bool {
+    crate::config::Config::load().is_ok_and(|config| crate::operator::available(&config.commands))
+}
+
+/// The tool that starts the Mac operator for a rough computer-use goal.
+fn operator_tool() -> Value {
+    json!({
+        "name": "operate_mac",
+        "description": "Start Huss's Mac operator in the background to carry out a rough goal on screen: apps, dialogs, settings and anything with no tool of its own here. Use it for anything on screen that takes more than a single quick look or press: it returns at once with an id, shows its steps on the capsule as activity, puts its questions on the capsule and writes back the user's answer, and wakes you with a summary when it is done so you can tell the user. Only one operator runs at a time.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": { "type": "string", "description": "The goal in plain words: what the user said, what to do, and how to tell it is done." }
+            },
+            "required": ["goal"]
+        }
+    })
+}
+
+fn tools_for(director: bool, operator: bool) -> Value {
     let mut tools = json!([
         {
             "name": "ask_user",
-            "description": "Ask the user a question on the capsule near the bottom of their screen and wait for the answer. Use this whenever you need a decision, a missing detail or confirmation before acting — and not when the request is already clear. Put the context needed to choose in the question text itself. Give 1 to 4 options only when the answer is a choice, each a short label of a few words, under about 40 characters, never a sentence, the one you recommend first: the user picks one with keys 1-4, or holds right Shift and speaks, and can also dismiss the question with Esc. The call returns once the user answers or dismisses it.",
+            "description": "Ask the user a question on the capsule near the bottom of their screen and wait for the answer. Use this whenever you need a decision, a missing detail or confirmation before acting — and not when the request is already clear. Keep the question short and plain, in one or two sentences, with the context needed to choose in the question text itself; the capsule always shows the whole question, wrapping it onto as many lines as it needs and scrolling if it is very long. Give 1 to 4 options only when the answer is a choice, each a short label of a few words, under about 40 characters, never a sentence, the one you recommend first: the user picks one with keys 1-4, or holds right Shift and speaks, and can also dismiss the question with Esc. The call returns once the user answers or dismisses it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "question": { "type": "string", "description": "The question, short and plain, in one or two sentences." },
+                    "question": { "type": "string", "description": "The question, short and plain, in one or two sentences. Shown in full on the capsule." },
                     "options": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -277,7 +347,7 @@ fn tools_for(director: bool) -> Value {
         },
         {
             "name": "remember",
-            "description": "Keep one fact about the user for later voice commands, such as which site they call the dashboard or which browser they prefer. For Earshot's director only. Never keep passwords, keys or other secrets.",
+            "description": "Keep one fact about the user for later voice commands, such as which site they call the dashboard or which browser they prefer. For Huss's director only. Never keep passwords, keys or other secrets.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -288,7 +358,7 @@ fn tools_for(director: bool) -> Value {
         },
         {
             "name": "forget",
-            "description": "Drop a note that was kept with remember. For Earshot's director only.",
+            "description": "Drop a note that was kept with remember. For Huss's director only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -310,12 +380,12 @@ fn tools_for(director: bool) -> Value {
         },
         {
             "name": "open_url",
-            "description": "Open a web address in a new tab or window of a browser: Zen by default, or the named app such as Safari. Only http or https addresses.",
+            "description": "Open a web address in a new tab or window of a browser: Zen when it is installed, else the default browser, or the named app such as Safari. Only http or https addresses.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "A full http or https URL." },
-                    "app": { "type": "string", "description": "The browser to open it in, for example Safari. Omit for Zen." }
+                    "app": { "type": "string", "description": "The browser to open it in, for example Safari. Omit for the usual one." }
                 },
                 "required": ["url"]
             }
@@ -343,7 +413,7 @@ fn tools_for(director: bool) -> Value {
         },
         {
             "name": "search_ai_mode",
-            "description": "Open Google AI Mode in a new tab in Zen for this search query. Use when the user asks to search, google or look something up.",
+            "description": "Open Google AI Mode in a new browser tab for this search query. Use when the user asks to search, google or look something up.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -370,12 +440,12 @@ fn tools_for(director: bool) -> Value {
         },
         {
             "name": "start_claude_session",
-            "description": "Start Claude (claude-roost) in one of the listed project folders. By default it opens an interactive session in a terminal the user can watch and steer, with `prompt` as its first message. Use mode \"oneshot\" only when the user asks for a background or one-shot run: it closes when the task finishes. Returns the session's id, for read_session and message_session. The user gets a report when it finishes. Use only when the user clearly asks for Claude or for a task in a named project.",
+            "description": "Start Claude in one of the listed project folders. This is the default way to get real work done: for a task that splits into independent subtasks, start one session per subtask and make all the calls together in the same reply so they run in parallel. By default it opens an interactive session in a tmux window the user can watch and steer, with `prompt` as its first message. Use mode \"oneshot\" for background work that needs no steering or when the user asks for a one-shot run: it closes when the task finishes. Returns the session's id, for read_session and message_session. Huss watches every session started this way and wakes you with a notice when it finishes, fails or needs the user; the user gets a report then too.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string", "description": "A folder name or path from the project list." },
-                    "prompt": { "type": "string", "description": "The task, as a clear instruction. Required for mode \"oneshot\"; omit for an interactive session when no task was given." },
+                    "prompt": { "type": "string", "description": "The task, as a clear instruction. Required for mode \"oneshot\"; omit only when the user asks for an empty interactive session." },
                     "mode": { "type": "string", "enum": ["session", "oneshot"], "description": "\"session\" (the default) opens an interactive Claude session; \"oneshot\" runs the task out of sight and closes when it finishes." }
                 },
                 "required": ["folder"]
@@ -383,6 +453,21 @@ fn tools_for(director: bool) -> Value {
         }
     ]);
     if director && let Some(list) = tools.as_array_mut() {
+        list.push(json!({
+            "name": "answer_command",
+            "description": "Give a command spoken while you were busy its own answer: call it as soon as you have dealt with a message tagged [command N]; one or two short sentences. For Huss's director only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "integer", "description": "The number N in the message's [command N] tag." },
+                    "answer": { "type": "string", "description": "What was done about that command, in one or two short sentences." }
+                },
+                "required": ["command", "answer"]
+            }
+        }));
+        if operator {
+            list.push(operator_tool());
+        }
         list.extend(crate::sessions::definitions());
     }
     tools
@@ -404,7 +489,7 @@ mod tests {
 
     #[test]
     fn the_tools_include_asking_and_app_control() {
-        let tools = tools_for(false);
+        let tools = tools_for(false, false);
         let names = tool_names(&tools);
         let base = [
             "ask_user",
@@ -430,8 +515,44 @@ mod tests {
     }
 
     #[test]
+    fn ask_user_asks_for_a_short_question_and_shows_it_whole() {
+        let tools = tools_for(false, false);
+        let ask = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "ask_user")
+            .unwrap();
+        let description = ask["description"].as_str().unwrap();
+        assert!(description.contains("short and plain, in one or two sentences"));
+        assert!(description.contains("always shows the whole question"));
+        let question = ask["inputSchema"]["properties"]["question"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(question.contains("short and plain, in one or two sentences"));
+        assert!(question.contains("Shown in full"));
+    }
+
+    #[test]
+    fn starting_a_claude_session_is_the_default_for_real_work() {
+        let definition = tools_for(true, false)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "start_claude_session")
+            .cloned()
+            .unwrap();
+        let description = definition["description"].as_str().unwrap();
+        assert!(description.contains("default way to get real work done"));
+        assert!(description.contains("one session per subtask"));
+        assert!(description.contains("same reply"));
+        assert!(description.contains("Huss watches every session"));
+        assert!(!description.contains("Use only when the user clearly asks"));
+    }
+
+    #[test]
     fn the_director_gets_the_session_tools_but_other_sessions_do_not() {
-        let tools = tools_for(true);
+        let tools = tools_for(true, true);
         let names = tool_names(&tools);
         let expected: Vec<String> = [
             "ask_user",
@@ -445,6 +566,8 @@ mod tests {
             "search_ai_mode",
             "run_raycast_script",
             "start_claude_session",
+            "answer_command",
+            "operate_mac",
             "list_sessions",
             "read_session",
             "message_session",
@@ -465,6 +588,43 @@ mod tests {
         assert_eq!(last, crate::sessions::NAMES);
         let denied = session_tool_for("read_session", &json!({}), false).unwrap_err();
         assert!(denied.contains("director"), "{denied}");
+        let denied = answer_command(&json!({ "command": 1, "answer": "Done." })).unwrap_err();
+        assert!(denied.contains("director"), "{denied}");
+    }
+
+    #[test]
+    fn answer_command_tells_the_director_to_answer_a_tagged_command() {
+        let tools = tools_for(true, false);
+        let answer = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "answer_command")
+            .unwrap();
+        let description = answer["description"].as_str().unwrap();
+        assert!(
+            description.contains("tags [command N]") || description.contains("tagged [command N]")
+        );
+        assert!(description.contains("one or two short sentences"));
+        let names = tool_names(&tools_for(false, false));
+        assert!(!names.iter().any(|name| name == "answer_command"));
+    }
+
+    #[test]
+    fn the_operator_tool_is_only_for_the_director_when_caddy_is_installed() {
+        assert!(!tool_names(&tools_for(false, true)).contains(&"operate_mac".to_owned()));
+        assert!(!tool_names(&tools_for(true, false)).contains(&"operate_mac".to_owned()));
+        let tools = tools_for(true, true);
+        let operator = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "operate_mac")
+            .unwrap();
+        let description = operator["description"].as_str().unwrap();
+        assert!(description.contains("returns at once with an id"));
+        assert!(description.contains("one operator runs at a time"));
+        assert_eq!(operator["inputSchema"]["required"], json!(["goal"]));
     }
 
     #[test]

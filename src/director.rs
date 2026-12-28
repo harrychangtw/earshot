@@ -3,7 +3,7 @@
 //! read everything and type there too. A command spoken while another is under way is typed at once:
 //! Claude queues it, and takes it up at its next step or as its next turn. It starts afresh once it has been quiet for [`REST`].
 //!
-//! Claude tells Earshot what it is doing through its hooks, which run `earshot hook` (see `ipc`).
+//! Claude tells Huss what it is doing through its hooks, which run `huss hook` (see `ipc`).
 
 use crate::command::{
     LAUNCH_TIMEOUT, Request, augmented_path, clip, ghostty_running, launch_ghostty, one_line,
@@ -12,10 +12,12 @@ use crate::command::{
 };
 use crate::config::Commands;
 use crate::feed::{self, Activity};
+use crate::operator::Operator;
+use crate::reports::DotState;
 use crate::session::{Event, Finished, Problem};
 use crate::sessions::asks;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
@@ -44,18 +46,23 @@ const RETRY_LAST: u32 = 5;
 const STALL: Duration = Duration::from_secs(20);
 /// A reply this short needs no card, unless it asks something.
 const SHORT_REPLY: usize = 90;
+/// The context size, in tokens, at which the director compacts itself. Claude Roost's context is
+/// 262144 tokens; compacting at half of it keeps the director's context lean and its replies
+/// quick. Claude Code's `autoCompactWindow` setting is in tokens and is honored from the
+/// director's `--settings` file.
+const COMPACT_WINDOW: u32 = 131_072;
 
-/// The turn id of a notice Earshot woke the director for: no spoken command owns it.
+/// The turn id of a notice Huss woke the director for: no spoken command owns it.
 const WAKE: u64 = 0;
 
 /// The tmux option that marks the director's pane.
-const MARK: &str = "@earshot_director";
-/// The environment variable that tells `earshot mcp` and `earshot hook` they serve the director.
-pub const TOKEN: &str = "EARSHOT_DIRECTOR";
+const MARK: &str = "@huss_director";
+/// The environment variable that tells `huss mcp` and `huss hook` they serve the director.
+pub const TOKEN: &str = "HUSS_DIRECTOR";
 /// What Claude writes in its transcript when the user presses Esc in the session.
 const INTERRUPTED: &str = "[Request interrupted by user";
-/// The event `earshot mcp` adds to Claude's own: the session has Earshot's tools.
-pub const READY: &str = "EarshotReady";
+/// The event `huss mcp` adds to Claude's own: the session has Huss's tools.
+pub const READY: &str = "HussReady";
 /// How much of the transcript's end is searched for it.
 const TAIL: u64 = 256 * 1024;
 /// The keys of Claude Code's `chat:sendNow` binding, which sends queued messages at once. Its
@@ -78,18 +85,28 @@ enum Message {
     Acted,
     /// The user clicked the dot of a queued command: send it without waiting.
     SendNow,
-    /// A session Earshot watches has finished, failed or needs the user: the notice to take up.
-    Wake(String),
+    /// The director started a Claude session for its current request: follow it to its notice.
+    Launched(String),
+    /// The director answered a queued command with `answer_command`.
+    Answered { command: u64, answer: String },
+    /// A session Huss watches has finished, failed or needs the user: the notice to take up,
+    /// and the session it is about.
+    Wake {
+        session: Option<String>,
+        note: String,
+    },
 }
 
-/// What the rest of Earshot reaches the director through.
+/// What the rest of Huss reaches the director through.
 #[derive(Clone)]
 pub struct Link {
     tx: Sender<Message>,
     /// The voice command under way, or 0.
     current: Arc<AtomicU64>,
-    /// Known only to the session this run of Earshot started.
+    /// Known only to the session this run of Huss started.
     token: Arc<str>,
+    /// The Mac operator the command worker starts and the director stops.
+    operator: Operator,
 }
 
 impl Link {
@@ -111,9 +128,25 @@ impl Link {
         let _ = self.tx.send(Message::SendNow);
     }
 
-    /// Wakes the director with a notice about a session it started, once it is free to take it.
-    pub fn wake(&self, note: String) {
-        let _ = self.tx.send(Message::Wake(note));
+    /// Wakes the director with a notice about session `session`, once it is free to take it.
+    pub fn wake(&self, session: &str, note: String) {
+        let _ = self.tx.send(Message::Wake {
+            session: (!session.is_empty()).then(|| session.to_owned()),
+            note,
+        });
+    }
+
+    /// Notes that the director started session `id` for its current request, so the notices of
+    /// all the sessions started for it lead to one combined report.
+    pub fn launched(&self, id: &str) {
+        if !id.is_empty() {
+            let _ = self.tx.send(Message::Launched(id.to_owned()));
+        }
+    }
+
+    /// The director answered queued command `command` with `answer_command`.
+    pub fn answered(&self, command: u64, answer: String) {
+        let _ = self.tx.send(Message::Answered { command, answer });
     }
 
     /// Whether `token` is the running director's.
@@ -126,12 +159,18 @@ impl Link {
         Some(self.current.load(Ordering::SeqCst)).filter(|id| *id != 0)
     }
 
+    /// The Mac operator, for the command worker to start.
+    pub fn operator(&self) -> Operator {
+        self.operator.clone()
+    }
+
     #[cfg(test)]
     pub fn idle(token: &str) -> Link {
         Link {
             tx: channel().0,
             current: Arc::new(AtomicU64::new(0)),
             token: token.into(),
+            operator: Operator::new(Vec::new(), channel().0),
         }
     }
 }
@@ -166,6 +205,50 @@ struct Next {
     typed: bool,
 }
 
+/// The sessions the director started for one user request, so their notices can be followed
+/// until all of them have reported and the director gives one combined report.
+#[derive(Default)]
+struct Fanout {
+    /// Every session id the director started for the request, in the order started.
+    started: Vec<String>,
+    /// Those of them that have sent a notice since.
+    reported: Vec<String>,
+}
+
+impl Fanout {
+    fn track(&mut self, id: &str) {
+        if !self.started.iter().any(|started| started == id) {
+            self.started.push(id.to_owned());
+        }
+    }
+
+    fn is_tracked(&self, id: &str) -> bool {
+        self.started.iter().any(|started| started == id)
+    }
+
+    fn report(&mut self, id: &str) {
+        if self.is_tracked(id) && !self.reported.iter().any(|reported| reported == id) {
+            self.reported.push(id.to_owned());
+        }
+    }
+
+    /// Sessions started for the request that have not reported yet, in the order started.
+    fn pending(&self) -> Vec<&str> {
+        self.started
+            .iter()
+            .filter(|started| !self.reported.contains(started))
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+/// A notice waiting for its turn with the director.
+struct Note {
+    text: String,
+    /// The session it is about, when that session was started for the tracked request.
+    session: Option<String>,
+}
+
 /// The command under way.
 struct Run {
     id: u64,
@@ -179,7 +262,7 @@ struct Run {
     limit: Duration,
     /// It went to a fresh session, so there is no use in trying another.
     fresh: bool,
-    /// The session is still starting. A command sent before Claude has Earshot's tools would be
+    /// The session is still starting. A command sent before Claude has Huss's tools would be
     /// answered without them.
     waiting: bool,
     /// Claude has accepted it.
@@ -214,7 +297,7 @@ impl Run {
         )
     }
 
-    /// A turn Earshot woke the director for on its own: a notice about a session. No spoken
+    /// A turn Huss woke the director for on its own: a notice about a session. No spoken
     /// command owns it; `prompt` is still the instructions a fresh session would need.
     fn wake(note: &str, prompt: String, now: Instant) -> Run {
         Run::make(WAKE, message(note), prompt, now, now)
@@ -252,20 +335,29 @@ struct Director<P> {
     run: Option<Run>,
     /// The commands spoken since, oldest first.
     queue: VecDeque<Next>,
-    /// When the session was last used; `None` when this run of Earshot has not started one.
+    /// When the session was last used; `None` when this run of Huss has not started one.
     used: Option<Instant>,
     /// Send the queued commands now as soon as they are typed.
     force_now: bool,
-    /// The instructions for a fresh session, from the last command or the last run of Earshot.
+    /// Commands that have a lasting dot of their own: queued, and marked or tagged in the window.
+    dotted: HashSet<u64>,
+    /// Those of them the director already answered with `answer_command`.
+    answered: HashSet<u64>,
+    /// The instructions for a fresh session, from the last command or the last run of Huss.
     prompt: Option<String>,
-    /// Notices from sessions Earshot watches, oldest first, waiting for their turn.
-    notes: VecDeque<String>,
+    /// Notices from sessions Huss watches, oldest first, waiting for their turn.
+    notes: VecDeque<Note>,
+    /// One group per spoken request, oldest first: the sessions each started, and which have
+    /// reported since.
+    groups: Vec<Fanout>,
     /// When the notices were last looked at.
     notes_looked: Instant,
     /// When a question in the director's window first kept the notices out, until it goes.
     notes_blocked: Option<Instant>,
     /// Whether notices wake the director.
     watch: bool,
+    /// The Mac operator, which the user can stop along with the turn.
+    operator: Operator,
 }
 
 impl<P: Pane> Director<P> {
@@ -282,18 +374,122 @@ impl<P: Pane> Director<P> {
                 }
             }
             Message::SendNow => self.send_now(),
-            Message::Wake(note) => self.wake(note, now),
+            Message::Launched(id) => self.launched(&id),
+            Message::Answered { command, answer } => self.answer_command(command, answer),
+            Message::Wake { session, note } => self.wake(session.as_deref(), note, now),
         }
     }
 
-    /// Wakes the director for a `note` about a session Earshot watches. It is taken up as the
-    /// next turn, or as soon as the command under way and the commands after it are over.
-    fn wake(&mut self, note: String, now: Instant) {
+    /// A session was started for the director's current request: it joins the newest group, whose
+    /// notices are followed until every session started for the request has reported, and its
+    /// dot shows it working.
+    fn launched(&mut self, id: &str) {
+        if self.groups.is_empty() {
+            self.groups.push(Fanout::default());
+        }
+        if let Some(group) = self.groups.last_mut() {
+            group.track(id);
+        }
+        let _ = self.events.send(Event::SessionDot {
+            id: id.to_owned(),
+            state: DotState::Working,
+            line: format!("{id} working"),
+        });
+    }
+
+    /// The director answered queued command `command` with its own `answer`; its dot ends with it.
+    /// One not typed into the window yet has no tag to answer.
+    fn answer_command(&mut self, command: u64, answer: String) {
+        let untagged = self
+            .queue
+            .iter()
+            .any(|next| next.request.id == command && !next.typed);
+        if !self.dotted.contains(&command) || self.answered.contains(&command) || untagged {
+            return;
+        }
+        self.answered.insert(command);
+        let _ = self.events.send(Event::CommandAnswer {
+            id: command,
+            answer,
+        });
+    }
+
+    /// Wakes the director for a `note` about session `session`. It is taken up as the next turn,
+    /// or as soon as the command under way and the commands after it are over.
+    fn wake(&mut self, session: Option<&str>, note: String, now: Instant) {
         if !self.watch {
             return;
         }
-        self.notes.push_back(note);
+        let tracked = session
+            .filter(|id| self.groups.iter().any(|group| group.is_tracked(id)))
+            .map(str::to_owned);
+        if let Some(id) = tracked.as_deref()
+            && let Some(group) = self.groups.iter_mut().find(|group| group.is_tracked(id))
+        {
+            group.report(id);
+        }
+        // The same news queued again while the director is busy is told once.
+        let repeated = self
+            .notes
+            .iter()
+            .any(|queued| queued.text == note && queued.session == tracked);
+        if !repeated {
+            self.notes.push_back(Note {
+                text: note,
+                session: tracked,
+            });
+        }
         self.start_wake(now);
+    }
+
+    /// The notices waiting, joined as one message, with what is still outstanding in each group
+    /// a notice belongs to; when a group has all reported, the instruction to give one combined
+    /// final report from all its results.
+    fn notes_text(&self) -> String {
+        let mut parts: Vec<String> = self.notes.iter().map(|note| note.text.clone()).collect();
+        let mut seen: Vec<usize> = Vec::new();
+        for note in &self.notes {
+            let Some(id) = note.session.as_deref() else {
+                continue;
+            };
+            let Some(at) = self.groups.iter().position(|group| group.is_tracked(id)) else {
+                continue;
+            };
+            if seen.contains(&at) {
+                continue;
+            }
+            seen.push(at);
+            let group = &self.groups[at];
+            let pending = group.pending();
+            if pending.is_empty() {
+                let all = group.started.join(", ");
+                parts.push(format!(
+                    "All the sessions you started for this request have now reported ({all}). \
+                     Read them with read_session if you need to, then give one combined final \
+                     report from all of their results in your last message on the card."
+                ));
+            } else {
+                parts.push(format!(
+                    "Sessions you started for this request that are still outstanding: {}. Do \
+                     not give the combined final report until they have all reported; report on \
+                     this one briefly with report_status.",
+                    pending.join(", ")
+                ));
+            }
+        }
+        parts.join(" ")
+    }
+
+    /// Drops groups that have reported in full, once their notices have gone out.
+    fn prune_groups(&mut self) {
+        self.groups
+            .retain(|group| !group.started.is_empty() && !group.pending().is_empty());
+    }
+
+    /// Starts a new group for a request, dropping old ones that never started a session.
+    fn new_group(&mut self) {
+        self.groups.retain(|group| !group.started.is_empty());
+        self.groups.push(Fanout::default());
     }
 
     /// Gives the notices waiting to the director as one turn. A session at hand gets them typed
@@ -318,27 +514,31 @@ impl<P: Pane> Director<P> {
                 }
             } else {
                 self.notes_blocked = None;
-                let text = self.notes.drain(..).collect::<Vec<_>>().join(" ");
+                let text = self.notes_text();
                 let wake = Run::wake(&text, prompt.clone().unwrap_or_default(), now);
                 if self.pane.send(&wake.text).is_ok() {
+                    self.notes.clear();
+                    self.prune_groups();
                     self.used = Some(now);
                     self.run = Some(wake);
                     return;
                 }
                 // The window could not take it: start a fresh session.
-                self.notes.push_front(text);
             }
         }
         self.notes_blocked = None;
         let Some(prompt) = prompt else {
             eprintln!(
-                "earshot: no instructions for the director; {} session notices dropped",
+                "huss: no instructions for the director; {} session notices dropped",
                 self.notes.len()
             );
             self.notes.clear();
+            self.prune_groups();
             return;
         };
-        let text = self.notes.drain(..).collect::<Vec<_>>().join(" ");
+        let text = self.notes_text();
+        self.notes.clear();
+        self.prune_groups();
         let wake = Run::wake(&text, prompt, now);
         self.start(wake, now);
     }
@@ -358,11 +558,25 @@ impl<P: Pane> Director<P> {
     }
 
     fn command(&mut self, request: Request, prompt: String, now: Instant) {
-        if self.run.is_none() {
+        self.new_group();
+        if stops(&request.text) {
+            if self.run.is_some() {
+                self.stop(request.id);
+            } else if self.operator.stop() {
+                // Only the operator was running: end it without starting a turn.
+                self.done(request.id, Ok(Finished::Nothing("Stopped".into())));
+            } else {
+                self.begin(request, prompt, now);
+            }
+        } else if self.run.is_none() {
             self.begin(request, prompt, now);
-        } else if stops(&request.text) {
-            self.stop(request.id);
         } else {
+            self.dotted.insert(request.id);
+            let _ = self.events.send(Event::CommandDot {
+                id: request.id,
+                state: DotState::Waiting,
+                line: format!("Queued: {}", one_line(&request.text)),
+            });
             self.queue.push_back(Next {
                 request,
                 prompt,
@@ -375,6 +589,13 @@ impl<P: Pane> Director<P> {
     /// Sends a command to the session, which has nothing else to do.
     fn begin(&mut self, request: Request, prompt: String, now: Instant) {
         let run = Run::new(request, prompt, now);
+        if self.dotted.contains(&run.id) && !self.answered.contains(&run.id) {
+            let _ = self.events.send(Event::CommandDot {
+                id: run.id,
+                state: DotState::Working,
+                line: format!("Working on: {}", one_line(&run.text)),
+            });
+        }
         let rested = self
             .used
             .is_none_or(|used| now.saturating_duration_since(used) >= REST);
@@ -396,10 +617,19 @@ impl<P: Pane> Director<P> {
         {
             return;
         }
+        let events = self.events.clone();
         let mut typed = false;
         for next in self.queue.iter_mut().filter(|next| !next.typed) {
             // One that fails is tried again; a window that is gone ends them all.
-            next.typed = self.pane.send(&message(&next.request.text)).is_ok();
+            let text = queued_message(next.request.id, &next.request.text);
+            next.typed = self.pane.send(&text).is_ok();
+            if next.typed {
+                let _ = events.send(Event::CommandDot {
+                    id: next.request.id,
+                    state: DotState::Working,
+                    line: format!("Working on: {}", one_line(&next.request.text)),
+                });
+            }
             typed |= next.typed;
         }
         if typed && std::mem::take(&mut self.force_now) {
@@ -481,7 +711,7 @@ impl<P: Pane> Director<P> {
                 let reply = field("last_assistant_message").unwrap_or_default().trim();
                 if !reply.contains(RAW_CALL) {
                     let finished = finished(reply, run.acted);
-                    self.finish(Ok(finished), now);
+                    self.finish(Ok(finished), reply, now);
                 } else if !run.acted
                     && !run.repeated
                     && self.queue.is_empty()
@@ -492,7 +722,7 @@ impl<P: Pane> Director<P> {
                     run.sent = now;
                 } else {
                     let why = "the model's answer came out garbled. Say it again".into();
-                    self.finish(Err(Problem::Command(why)), now);
+                    self.finish(Err(Problem::Command(why)), "", now);
                 }
             }
             Some("StopFailure") => {
@@ -533,7 +763,7 @@ impl<P: Pane> Director<P> {
             }
             if run.transcript.as_ref().is_some_and(interrupted) {
                 // The user stopped it in its window, and has it in front of them.
-                self.finish(Ok(Finished::Acted), now);
+                self.finish(Ok(Finished::Acted), "", now);
             } else if !self.pane.alive() {
                 self.fail("the director's window was closed".into());
             } else {
@@ -591,8 +821,8 @@ impl<P: Pane> Director<P> {
                 "this Mac is offline. Connect and say it again"
             };
             // Claude would carry the commands out later, when nobody expects it any more.
-            self.halt();
-            self.finish(Err(Problem::Command(why.into())), now);
+            self.halt(why);
+            self.finish(Err(Problem::Command(why.into())), "", now);
             return;
         }
         let retry = retry.filter(|retry| retry.attempt >= RETRY_SHOWN);
@@ -610,15 +840,17 @@ impl<P: Pane> Director<P> {
         }
     }
 
-    /// The user said stop, as command `id`: ends the command under way and drops the queued ones.
+    /// The user said stop, as command `id`: ends the command under way, the operator and the
+    /// queued commands.
     fn stop(&mut self, id: u64) {
-        self.halt();
+        self.operator.stop();
+        self.halt("Stopped");
         self.done(id, Ok(Finished::Acted));
-        self.end(Ok(Finished::Nothing("Stopped".into())));
+        self.end(Ok(Finished::Nothing("Stopped".into())), "");
     }
 
     /// Stops the session, and drops the queued commands with what it does.
-    fn halt(&mut self) {
+    fn halt(&mut self, why: &str) {
         if self.run.as_ref().is_some_and(|run| run.accepted) {
             let queued = self.queue.iter().filter(|next| next.typed).count();
             self.pane.interrupt(queued);
@@ -629,6 +861,7 @@ impl<P: Pane> Director<P> {
         }
         self.force_now = false;
         for next in std::mem::take(&mut self.queue) {
+            self.drop_dot(next.request.id, why);
             self.done(next.request.id, Ok(Finished::Acted));
         }
     }
@@ -636,21 +869,21 @@ impl<P: Pane> Director<P> {
     /// Ends every command, with a session that is of no more use.
     fn fail(&mut self, why: String) {
         if !self.queue.is_empty() {
-            self.halt();
+            self.halt(&why);
         }
         self.used = None;
-        self.end(Err(Problem::Command(why)));
+        self.end(Err(Problem::Command(why)), "");
     }
 
     /// The turn is over. What was queued and did not go into it is the next one: Claude takes all
     /// of that up together, by itself.
-    fn finish(&mut self, outcome: Result<Finished, Problem>, now: Instant) {
+    fn finish(&mut self, outcome: Result<Finished, Problem>, reply: &str, now: Instant) {
         let transcript = self.run.as_ref().and_then(|run| run.transcript.clone());
         let (typed, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue)
             .into_iter()
             .partition(|next| next.typed);
         let (joined, next): (Vec<_>, Vec<_>) = typed.into_iter().partition(|next| {
-            let text = message(&next.request.text);
+            let text = queued_message(next.request.id, &next.request.text);
             transcript
                 .as_ref()
                 .is_some_and(|(path, prompt)| joined_turn(path, prompt, &text))
@@ -660,17 +893,20 @@ impl<P: Pane> Director<P> {
             self.force_now = false;
         }
         for next in joined {
+            self.settle_dot(next.request.id, &outcome, reply);
             self.done(next.request.id, Ok(Finished::Acted));
         }
-        self.end(outcome);
+        self.end(outcome, reply);
 
         let mut next = next.into_iter();
         if let Some(first) = next.next() {
-            let mut run = Run::new(first.request, first.prompt, now);
+            let id = first.request.id;
+            let text = queued_message(id, &first.request.text);
+            let mut run = Run::make(id, text, first.prompt, first.request.released, now);
             run.accepted = true;
             run.transcript = transcript.map(|(path, _)| (path, String::new()));
             for other in next {
-                run.last = message(&other.request.text);
+                run.last = queued_message(other.request.id, &other.request.text);
                 run.along.push(other.request.id);
             }
             self.current.store(run.id, Ordering::SeqCst);
@@ -683,22 +919,59 @@ impl<P: Pane> Director<P> {
     }
 
     /// Reports how the command under way ended, and the ones that went along with it.
-    fn end(&mut self, outcome: Result<Finished, Problem>) {
+    fn end(&mut self, outcome: Result<Finished, Problem>, reply: &str) {
         let Some(run) = self.run.take() else {
             return;
         };
         self.current.store(0, Ordering::SeqCst);
         if run.id != WAKE {
             eprintln!(
-                "earshot: command {} {} ms after release",
+                "huss: command {} {} ms after release",
                 if outcome.is_ok() { "done" } else { "failed" },
                 run.released.elapsed().as_millis()
             );
         }
+        for id in run.along.iter().copied() {
+            self.settle_dot(id, &outcome, reply);
+        }
         for id in run.along {
             self.done(id, Ok(Finished::Acted));
         }
+        self.settle_dot(run.id, &outcome, reply);
         self.done(run.id, outcome);
+    }
+
+    /// Ends the dot of queued command `id` with the outcome of the turn it ran in, unless the
+    /// director already answered it with `answer_command`.
+    fn settle_dot(&mut self, id: u64, outcome: &Result<Finished, Problem>, reply: &str) {
+        if !self.dotted.remove(&id) {
+            return;
+        }
+        if self.answered.remove(&id) {
+            return;
+        }
+        let (state, line) = match outcome {
+            Err(problem) => (DotState::Failed, problem.message()),
+            Ok(_) if !reply.trim().is_empty() => (DotState::Done, reply.trim().to_owned()),
+            Ok(Finished::Nothing(note)) => (DotState::Done, note.clone()),
+            Ok(_) => (DotState::Done, "Done".into()),
+        };
+        let _ = self.events.send(Event::CommandDot { id, state, line });
+    }
+
+    /// Ends the dot of a queued command dropped without a turn, as failed with `why`.
+    fn drop_dot(&mut self, id: u64, why: &str) {
+        if !self.dotted.remove(&id) {
+            return;
+        }
+        if self.answered.remove(&id) {
+            return;
+        }
+        let _ = self.events.send(Event::CommandDot {
+            id,
+            state: DotState::Failed,
+            line: why.to_owned(),
+        });
     }
 
     fn done(&self, id: u64, outcome: Result<Finished, Problem>) {
@@ -753,6 +1026,12 @@ fn message(text: &str) -> String {
     let text = one_line(text);
     text.trim_start_matches(['/', '!', '#', '-', ' '])
         .to_owned()
+}
+
+/// The message for command `id` typed into the session while another is under way, tagged so that
+/// the director can answer it on its own. Exact comparisons use this same text.
+fn queued_message(id: u64, text: &str) -> String {
+    format!("{} [command {id}]", message(text))
 }
 
 /// The end of the transcript at `path`.
@@ -844,7 +1123,7 @@ pub fn spawn(config: &Commands, mcp: &Path, tools: Tools, events: Sender<Event>)
     let token: Arc<str> = new_token().into();
     let data = crate::config::data_dir();
     // The instructions the last session was given, in case a notice wakes a fresh director
-    // before any command has been routed in this run of Earshot.
+    // before any command has been routed in this run of Huss.
     let prompt = std::fs::read_to_string(data.join("director-prompt.md"))
         .ok()
         .map(|text| text.trim().to_owned())
@@ -857,7 +1136,8 @@ pub fn spawn(config: &Commands, mcp: &Path, tools: Tools, events: Sender<Event>)
         token: token.clone(),
         pane: None,
     };
-    run(pane, events, token, prompt, config.watch_sessions)
+    let operator = Operator::new(config.operator_command.clone(), events.clone());
+    run(pane, events, token, prompt, config.watch_sessions, operator)
 }
 
 fn run(
@@ -866,6 +1146,7 @@ fn run(
     token: Arc<str>,
     prompt: Option<String>,
     watch: bool,
+    operator: Operator,
 ) -> Link {
     let (tx, rx) = channel();
     let current = Arc::new(AtomicU64::new(0));
@@ -873,9 +1154,10 @@ fn run(
         tx,
         current: current.clone(),
         token,
+        operator: operator.clone(),
     };
     std::thread::Builder::new()
-        .name("earshot-director".into())
+        .name("huss-director".into())
         .spawn(move || {
             let mut director = Director {
                 pane,
@@ -885,11 +1167,15 @@ fn run(
                 queue: VecDeque::new(),
                 used: None,
                 force_now: false,
+                dotted: HashSet::new(),
+                answered: HashSet::new(),
                 prompt,
                 notes: VecDeque::new(),
+                groups: Vec::new(),
                 notes_looked: Instant::now(),
                 notes_blocked: None,
                 watch,
+                operator,
             };
             loop {
                 // Nothing to look after between commands: sleep until a message comes, unless
@@ -955,7 +1241,7 @@ impl Tmux {
     fn try_start(&mut self, prompt: &str) -> Result<(), String> {
         let folder = self.folder();
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = crate::command::program()?;
         // Files, because tmux takes no command longer than 16 KB.
         std::fs::write(self.data.join("director-prompt.md"), prompt).map_err(|e| e.to_string())?;
         std::fs::write(
@@ -992,9 +1278,10 @@ impl Tmux {
             .arg(&folder)
             .arg("-e")
             .arg(tmux_path_env())
-            // Not with tmux's -e, which a new session passes on to every later pane.
+            // Not with tmux's -e, which a new session passes on to every later pane; and clear
+            // what the server may carry from one, before setting this director's own token.
             .args(["--", "/usr/bin/env"])
-            .arg(format!("{TOKEN}={}", self.token))
+            .args(crate::sessions::env_args(TOKEN, &self.token))
             .args(&line);
         let said = output(command).ok_or("tmux did not open its window")?;
         let pane = match place[0].as_str() {
@@ -1106,7 +1393,7 @@ pub fn type_into(tmux: &Path, pane: &str, text: &str) -> Result<(), String> {
     // Clears a half-typed line, or the message that an interrupt put back.
     press(tmux, pane, "C-u");
     // A buffer for each pane: the director and its session tools may type at the same time.
-    let buffer = format!("earshot-{}", pane.trim_start_matches('%'));
+    let buffer = format!("huss-{}", pane.trim_start_matches('%'));
     let mut fill = Process::new(tmux);
     fill.args(["set-buffer", "-b", &buffer, "--", text]);
     output(fill).ok_or_else(gone)?;
@@ -1205,14 +1492,14 @@ fn online() -> bool {
     })
 }
 
-/// The director's pane in any tmux session, also one from an earlier run of Earshot.
+/// The director's pane in any tmux session, also one from an earlier run of Huss.
 fn find(tmux: &Path) -> Option<String> {
     let mut command = Process::new(tmux);
     command.args([
         "list-panes",
         "-a",
         "-F",
-        &format!("#{{pane_id}} #{{{MARK}}}"),
+        &format!("#{{pane_id}} {}", crate::legacy::DIRECTOR_MARK),
     ]);
     marked(&output(command)?)
 }
@@ -1229,25 +1516,24 @@ pub fn in_front(tmux: &Path, session: &str) -> bool {
     let mut command = Process::new(tmux);
     command
         .args(["list-panes", "-t", &format!("={session}:")])
-        .args(["-F", &format!("#{{pane_id}} #{{{MARK}}}")]);
+        .args(["-F", &format!("#{{pane_id}} {}", crate::legacy::DIRECTOR_MARK)]);
     output(command).is_some_and(|panes| marked(&panes).is_some())
 }
 
-/// Brings the director's window up in a terminal, or says why not.
-pub fn show() -> Result<(), String> {
-    let tmux = resolve_program("tmux")?;
-    let pane = find(&tmux).ok_or("The director starts with your first voice command")?;
+/// Brings the tmux `pane`'s window and pane to the front in a terminal, or says why not.
+pub fn bring(tmux: &Path, pane: &str) -> Result<(), String> {
     let ask = |arguments: &[&str]| {
-        let mut command = Process::new(&tmux);
-        command.args(&arguments[..1]).args(["-t", &pane]);
+        let mut command = Process::new(tmux);
+        command.args(&arguments[..1]).args(["-t", pane]);
         command.args(&arguments[1..]);
         output(command)
     };
-    let failure = "could not open the director's window";
+    let failure = "could not open its tmux window";
     let session = ask(&["display-message", "-p", "#{session_name}"]).ok_or(failure)?;
     ask(&["select-window"]).ok_or(failure)?;
+    ask(&["select-pane"]).ok_or(failure)?;
     let target = format!("={}", session.trim());
-    let mut clients = Process::new(&tmux);
+    let mut clients = Process::new(tmux);
     clients.args(["list-clients", "-t", &target]);
     if ghostty_running() && output(clients).is_some_and(|said| !said.trim().is_empty()) {
         let mut open = Process::new("/usr/bin/open");
@@ -1255,7 +1541,14 @@ pub fn show() -> Result<(), String> {
         return output(open).map(drop).ok_or_else(|| failure.into());
     }
     let attach = ["attach".to_owned(), "-t".to_owned(), target];
-    launch_ghostty(&tmux, &attach, None, failure)
+    launch_ghostty(tmux, &attach, None, failure)
+}
+
+/// Brings the director's window up in a terminal, or says why not.
+pub fn show() -> Result<(), String> {
+    let tmux = resolve_program("tmux")?;
+    let pane = find(&tmux).ok_or("The director starts with your first voice command")?;
+    bring(&tmux, &pane)
 }
 
 /// Runs a quick command and returns what it said, or `None` if it failed or hung.
@@ -1315,7 +1608,7 @@ fn trust_step(screen: &str, folder: &Path) -> Option<&'static str> {
     })
 }
 
-/// A hook that runs `earshot hook` and is not waited for long.
+/// A hook that runs `huss hook` and is not waited for long.
 pub fn hook_command(exe: &Path) -> Value {
     hook_for(exe, 5)
 }
@@ -1330,12 +1623,15 @@ fn hook_for(exe: &Path, seconds: u64) -> Value {
     json!([{ "hooks": [{ "type": "command", "command": command, "timeout": seconds }] }])
 }
 
-/// The hooks that tell Earshot what the session is doing.
+/// The hooks that tell Huss what the session is doing.
 fn hook_settings(exe: &Path) -> Value {
     let hook = hook_command(exe);
     json!({
-        // Earshot keeps the director's memory.
+        // Huss keeps the director's memory.
         "autoMemoryEnabled": false,
+        // Compact the director at COMPACT_WINDOW tokens rather than near the full context.
+        "autoCompactEnabled": true,
+        "autoCompactWindow": COMPACT_WINDOW,
         // What finishes after the director has answered would have nobody to tell.
         "env": { "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1" },
         "hooks": {
@@ -1350,8 +1646,8 @@ fn hook_settings(exe: &Path) -> Value {
     })
 }
 
-/// Earshot's own tools, which the director may call without asking.
-pub const TOOLS: [&str; 14] = [
+/// Huss's own tools, which the director may call without asking.
+pub const TOOLS: [&str; 16] = [
     "ask_user",
     "report_status",
     "remember",
@@ -1363,10 +1659,15 @@ pub const TOOLS: [&str; 14] = [
     "search_ai_mode",
     "run_raycast_script",
     "start_claude_session",
+    "answer_command",
+    "operate_mac",
     "list_sessions",
     "read_session",
     "message_session",
 ];
+
+/// The operator tool, present only when the caddy operator is installed.
+const OPERATE_TOOL: &str = "operate_mac";
 
 /// Claude's own way to ask, which would wait in a window that may be out of sight. `ask_user`
 /// asks on the capsule instead.
@@ -1380,6 +1681,8 @@ pub struct Tools {
     pub chrome: bool,
     /// cue's computer-use tools, which read and drive the front window of any app.
     pub cue: bool,
+    /// The Mac operator, which carries out a rough computer-use goal in the background.
+    pub operator: bool,
 }
 
 /// The pattern that allows every tool of the Pageboy server, which drives Chrome and reads pages.
@@ -1393,7 +1696,7 @@ pub const CUE_TOOLS: &str = "mcp__cue__*";
 const FREEDOM: [&str; 2] = ["--dangerously-skip-permissions", "--permission-mode"];
 
 /// The arguments for a fresh director: a full Claude session, with the user's own settings and MCP
-/// servers, that also has Earshot's tools and the optional servers in `tools`.
+/// servers, that also has Huss's tools and the optional servers in `tools`.
 fn director_args(
     configured: &[String],
     mcp: &Path,
@@ -1401,7 +1704,11 @@ fn director_args(
     settings: &Path,
     tools: Tools,
 ) -> Vec<String> {
-    let mut allowed_tools: Vec<String> = TOOLS.map(|tool| format!("mcp__earshot__{tool}")).into();
+    let mut allowed_tools: Vec<String> = TOOLS
+        .into_iter()
+        .filter(|tool| tools.operator || *tool != OPERATE_TOOL)
+        .map(|tool| format!("mcp__huss__{tool}"))
+        .collect();
     if tools.chrome {
         allowed_tools.push(CHROME_TOOLS.into());
     }
@@ -1483,16 +1790,21 @@ mod tests {
 
     fn director() -> (Director<Fake>, Receiver<Event>) {
         let (events, incoming) = channel();
+        let operator = Operator::new(Vec::new(), events.clone());
         let director = Director {
             pane: Fake::default(),
             events,
+            operator,
             current: Arc::new(AtomicU64::new(0)),
             run: None,
             queue: VecDeque::new(),
             used: None,
             force_now: false,
+            dotted: HashSet::new(),
+            answered: HashSet::new(),
             prompt: None,
             notes: VecDeque::new(),
+            groups: Vec::new(),
             notes_looked: Instant::now(),
             notes_blocked: None,
             watch: true,
@@ -1513,6 +1825,14 @@ mod tests {
         d.on(Message::Hook(event), at);
     }
 
+    /// A notice not tied to a tracked session.
+    fn wake(note: &str) -> Message {
+        Message::Wake {
+            session: None,
+            note: note.into(),
+        }
+    }
+
     fn ready(d: &mut Director<Fake>, at: Instant) {
         hook(d, json!({ "hook_event_name": READY }), at);
     }
@@ -1529,22 +1849,22 @@ mod tests {
     fn a_session_notice_wakes_the_director_and_its_reply_is_no_command() {
         let (mut d, incoming) = director();
         let t = Instant::now();
-        say(&mut d, 1, "start claude in earshot", t);
+        say(&mut d, 1, "start claude in huss", t);
         ready(&mut d, t);
         hook(&mut d, submit(), t);
-        hook(&mut d, stop("Started earshot-15."), t);
+        hook(&mut d, stop("Started huss-15."), t);
         assert!(matches!(
             incoming.try_iter().last(),
             Some(Event::CommandDone { id: 1, .. })
         ));
-        let note = "[Earshot notice, not a spoken command] Session earshot-15 (earshot) finished its turn.";
+        let note = "[Huss notice, not a spoken command] Session huss-15 (huss) finished its turn.";
         let now = t + Duration::from_secs(60);
-        d.on(Message::Wake(note.into()), now);
+        d.on(wake(note), now);
         assert_eq!(
             d.pane.did,
             [
                 "start".to_owned(),
-                "send start claude in earshot".to_owned(),
+                "send start claude in huss".to_owned(),
                 format!("send {note}")
             ]
         );
@@ -1554,7 +1874,7 @@ mod tests {
             "no voice command owns it"
         );
         hook(&mut d, submit(), now);
-        let reply = "earshot-15 finished: tests pass.\nAll good.";
+        let reply = "huss-15 finished: tests pass.\nAll good.";
         hook(&mut d, stop(reply), now + Duration::from_secs(5));
         assert_eq!(
             incoming.try_iter().last(),
@@ -1564,10 +1884,269 @@ mod tests {
     }
 
     #[test]
+    fn notices_of_sessions_started_for_a_request_lead_to_one_combined_report() {
+        let (mut d, incoming) = director();
+        let t = Instant::now();
+        say(&mut d, 1, "do both things", t);
+        ready(&mut d, t);
+        hook(&mut d, submit(), t);
+        d.on(Message::Launched("repo-1".into()), t);
+        d.on(Message::Launched("repo-2".into()), t);
+        hook(&mut d, stop("Started repo-1 and repo-2."), t);
+        let _ = incoming.try_iter().count();
+
+        let now = t + Duration::from_secs(60);
+        d.on(
+            Message::Wake {
+                session: Some("repo-1".into()),
+                note: "[Huss notice, not a spoken command] Session repo-1 (repo) finished its turn."
+                    .into(),
+            },
+            now,
+        );
+        let first = d.pane.did.last().unwrap().clone();
+        assert!(first.contains("Session repo-1"), "{first}");
+        assert!(first.contains("still outstanding: repo-2"), "{first}");
+        assert!(
+            first.contains("Do not give the combined final report"),
+            "{first}"
+        );
+        hook(&mut d, submit(), now);
+        hook(&mut d, stop("repo-1 finished."), now);
+
+        let later = now + Duration::from_secs(60);
+        d.on(
+            Message::Wake {
+                session: Some("repo-2".into()),
+                note: "[Huss notice, not a spoken command] Session repo-2 (repo) finished its turn."
+                    .into(),
+            },
+            later,
+        );
+        let last = d.pane.did.last().unwrap().clone();
+        assert!(last.contains("Session repo-2"), "{last}");
+        assert!(
+            last.contains(
+                "All the sessions you started for this request have now reported (repo-1, repo-2)"
+            ),
+            "{last}"
+        );
+        assert!(last.contains("one combined final report"), "{last}");
+        assert!(last.contains("read_session"), "{last}");
+    }
+
+    #[test]
+    fn notices_arriving_together_are_joined_with_the_outstanding_sessions() {
+        let (mut d, _incoming, t) = accepted();
+        d.on(Message::Launched("repo-1".into()), t);
+        d.on(Message::Launched("repo-2".into()), t);
+        let notice = |id: &str| Message::Wake {
+            session: Some(id.into()),
+            note: format!(
+                "[Huss notice, not a spoken command] Session {id} (repo) finished its turn."
+            ),
+        };
+        d.on(notice("repo-1"), t);
+        d.on(notice("repo-2"), t);
+        hook(&mut d, stop("Done."), t);
+        let sent = d.pane.did.last().unwrap();
+        assert!(sent.contains("Session repo-1"), "{sent}");
+        assert!(sent.contains("Session repo-2"), "{sent}");
+        assert!(
+            sent.contains("have now reported (repo-1, repo-2)"),
+            "{sent}"
+        );
+        assert!(!sent.contains("still outstanding"), "{sent}");
+    }
+
+    #[test]
+    fn a_notice_for_an_untracked_session_carries_no_outstanding_list() {
+        let (mut d, _incoming) = director();
+        let t = Instant::now();
+        say(&mut d, 1, "hi", t);
+        ready(&mut d, t);
+        hook(&mut d, submit(), t);
+        hook(&mut d, stop(""), t);
+        let now = t + Duration::from_secs(1);
+        d.on(
+            Message::Wake {
+                session: Some("other-1".into()),
+                note: "[Huss notice, not a spoken command] Session other-1 (repo) finished its turn."
+                    .into(),
+            },
+            now,
+        );
+        let sent = d.pane.did.last().unwrap();
+        assert!(sent.contains("Session other-1"), "{sent}");
+        assert!(!sent.contains("outstanding"), "{sent}");
+        assert!(!sent.contains("combined final report"), "{sent}");
+    }
+
+    #[test]
+    fn a_new_command_follows_only_the_sessions_it_starts() {
+        let (mut d, _incoming) = director();
+        let t = Instant::now();
+        say(&mut d, 1, "first", t);
+        ready(&mut d, t);
+        hook(&mut d, submit(), t);
+        d.on(Message::Launched("repo-1".into()), t);
+        hook(&mut d, stop("Started repo-1."), t);
+        let later = t + Duration::from_secs(60);
+        say(&mut d, 2, "second", later);
+        hook(&mut d, submit(), later);
+        d.on(Message::Launched("repo-2".into()), later);
+        hook(&mut d, stop("Started repo-2."), later);
+        let now = later + Duration::from_secs(1);
+        d.on(
+            Message::Wake {
+                session: Some("repo-1".into()),
+                note: "[Huss notice, not a spoken command] Session repo-1 (repo) finished its turn."
+                    .into(),
+            },
+            now,
+        );
+        let sent = d.pane.did.last().unwrap();
+        assert!(sent.contains("Session repo-1"), "{sent}");
+        assert!(sent.contains("have now reported (repo-1)"), "{sent}");
+        assert!(!sent.contains("repo-2"), "{sent}");
+        assert!(!sent.contains("outstanding"), "{sent}");
+    }
+
+    #[test]
+    fn a_later_command_keeps_following_the_sessions_of_the_request_before() {
+        let (mut d, _incoming) = director();
+        let t = Instant::now();
+        say(&mut d, 1, "first", t);
+        ready(&mut d, t);
+        hook(&mut d, submit(), t);
+        d.on(Message::Launched("repo-1".into()), t);
+        d.on(Message::Launched("repo-2".into()), t);
+        hook(&mut d, stop("Started both."), t);
+
+        let later = t + Duration::from_secs(60);
+        say(&mut d, 2, "second", later);
+        hook(&mut d, submit(), later);
+        hook(&mut d, stop("Nothing to do."), later);
+
+        let now = later + Duration::from_secs(1);
+        d.on(
+            Message::Wake {
+                session: Some("repo-1".into()),
+                note: "[Huss notice, not a spoken command] Session repo-1 (repo) finished its turn."
+                    .into(),
+            },
+            now,
+        );
+        let first = d.pane.did.last().unwrap().clone();
+        assert!(first.contains("Session repo-1"), "{first}");
+        assert!(first.contains("still outstanding: repo-2"), "{first}");
+        assert!(
+            first.contains("Do not give the combined final report"),
+            "{first}"
+        );
+        hook(&mut d, submit(), now);
+        hook(&mut d, stop("repo-1 finished."), now);
+
+        let after = now + Duration::from_secs(60);
+        d.on(
+            Message::Wake {
+                session: Some("repo-2".into()),
+                note: "[Huss notice, not a spoken command] Session repo-2 (repo) finished its turn."
+                    .into(),
+            },
+            after,
+        );
+        let last = d.pane.did.last().unwrap().clone();
+        assert!(last.contains("Session repo-2"), "{last}");
+        assert!(
+            last.contains(
+                "All the sessions you started for this request have now reported (repo-1, repo-2)"
+            ),
+            "{last}"
+        );
+        assert!(last.contains("one combined final report"), "{last}");
+        assert!(last.contains("read_session"), "{last}");
+        // The group is dropped once it has reported in full and its notices have gone out.
+        assert!(d.groups.iter().all(|group| !group.is_tracked("repo-1")));
+        assert!(d.groups.iter().all(|group| !group.is_tracked("repo-2")));
+    }
+
+    #[test]
+    fn answer_command_ends_a_queued_commands_dot_and_the_turns_reply_does_not_twice() {
+        let (mut d, incoming) = director();
+        let t = Instant::now();
+        say(&mut d, 1, "a", t);
+        ready(&mut d, t);
+        hook(&mut d, submit(), t);
+        say(&mut d, 2, "b", t);
+        let _ = incoming.try_iter().count();
+        // An answer for a command that was not queued is ignored.
+        d.on(
+            Message::Answered {
+                command: 1,
+                answer: "Not a queued one.".into(),
+            },
+            t,
+        );
+        assert_eq!(incoming.try_iter().count(), 0);
+        d.on(
+            Message::Answered {
+                command: 2,
+                answer: "Opened the notes.".into(),
+            },
+            t,
+        );
+        assert_eq!(
+            incoming.try_iter().collect::<Vec<_>>(),
+            [Event::CommandAnswer {
+                id: 2,
+                answer: "Opened the notes.".into()
+            }]
+        );
+        // The turn's own reply ends the main command, not the answered one again.
+        hook(&mut d, stop("Both done."), t);
+        let events: Vec<_> = incoming.try_iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::CommandDot { id: 2, .. })),
+            "{events:?}"
+        );
+        hook(&mut d, stop("Second done."), t);
+        let events: Vec<_> = incoming.try_iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::CommandDot { id: 2, .. })),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_started_session_shows_a_working_dot_and_keeps_following_it() {
+        let (mut d, incoming) = director();
+        let t = Instant::now();
+        say(&mut d, 1, "start", t);
+        ready(&mut d, t);
+        hook(&mut d, submit(), t);
+        let _ = incoming.try_iter().count();
+        d.on(Message::Launched("repo-1".into()), t);
+        assert_eq!(
+            incoming.try_iter().collect::<Vec<_>>(),
+            [Event::SessionDot {
+                id: "repo-1".into(),
+                state: DotState::Working,
+                line: "repo-1 working".into()
+            }]
+        );
+        assert!(d.groups.iter().any(|group| group.is_tracked("repo-1")));
+    }
+
+    #[test]
     fn a_notice_waits_for_the_command_under_way() {
         let (mut d, incoming, t) = accepted();
         let now = t + Duration::from_secs(1);
-        d.on(Message::Wake("note".into()), now);
+        d.on(wake("note"), now);
         assert_eq!(d.pane.did, ["start", "send a"], "nothing typed mid-command");
         let t3 = now + Duration::from_secs(2);
         hook(&mut d, stop("A long answer.\nIn two lines."), t3);
@@ -1580,11 +2159,11 @@ mod tests {
         );
         assert_eq!(d.pane.did, ["start", "send a", "send note"]);
         hook(&mut d, submit(), t3);
-        hook(&mut d, stop("earshot-15 finished: fixed."), t3 + LOOK);
+        hook(&mut d, stop("huss-15 finished: fixed."), t3 + LOOK);
         assert_eq!(
             incoming.try_iter().last(),
             Some(Event::Wake(Ok(Finished::Nothing(
-                "earshot-15 finished: fixed.".into()
+                "huss-15 finished: fixed.".into()
             ))))
         );
     }
@@ -1598,8 +2177,8 @@ mod tests {
         hook(&mut d, submit(), t);
         hook(&mut d, stop(""), t);
         let later = t + REST;
-        let note = "[Earshot notice, not a spoken command] Session earshot-15 (earshot) stopped: overloaded.";
-        d.on(Message::Wake(note.into()), later);
+        let note = "[Huss notice, not a spoken command] Session huss-15 (huss) stopped: overloaded.";
+        d.on(wake(note), later);
         assert_eq!(d.pane.did, ["start", "send a", "start"]);
         assert_eq!(
             d.pane.started.last().map(String::as_str),
@@ -1621,13 +2200,34 @@ mod tests {
         d.pane.screen = "Do you want to proceed?\n ❯ 1. Yes\n   2. No".into();
         hook(&mut d, stop(""), t);
         let now = t + Duration::from_secs(1);
-        d.on(Message::Wake("note one".into()), now);
-        d.on(Message::Wake("note two".into()), now);
+        d.on(wake("note one"), now);
+        d.on(wake("note two"), now);
         assert_eq!(d.pane.did, ["start", "send a"], "not typed over a question");
         d.tick(now + LOOK);
         assert_eq!(d.pane.did, ["start", "send a"]);
         d.pane.screen.clear();
         d.tick(now + 2 * LOOK);
+        assert_eq!(
+            d.pane.did.last().map(String::as_str),
+            Some("send note one note two")
+        );
+    }
+
+    #[test]
+    fn the_same_notice_queued_again_is_told_once() {
+        let (mut d, _incoming) = director();
+        let t = Instant::now();
+        say(&mut d, 1, "a", t);
+        ready(&mut d, t);
+        hook(&mut d, submit(), t);
+        d.pane.screen = "Do you want to proceed?\n ❯ 1. Yes\n   2. No".into();
+        hook(&mut d, stop(""), t);
+        let now = t + Duration::from_secs(1);
+        d.on(wake("note one"), now);
+        d.on(wake("note one"), now);
+        d.on(wake("note two"), now);
+        d.pane.screen.clear();
+        d.tick(now + LOOK);
         assert_eq!(
             d.pane.did.last().map(String::as_str),
             Some("send note one note two")
@@ -1644,7 +2244,7 @@ mod tests {
         d.pane.screen = "❯ 1. Yes\n  2. No".into();
         hook(&mut d, stop(""), t);
         let now = t + Duration::from_secs(1);
-        d.on(Message::Wake("note".into()), now);
+        d.on(wake("note"), now);
         d.tick(now + ACCEPT);
         assert_eq!(d.pane.did, ["start", "send a", "start"]);
         assert_eq!(
@@ -1662,7 +2262,7 @@ mod tests {
         hook(&mut d, submit(), t);
         hook(&mut d, stop(""), t);
         let now = t + Duration::from_secs(1);
-        d.on(Message::Wake("note".into()), now);
+        d.on(wake("note"), now);
         assert_eq!(d.pane.did, ["start", "send a", "send note"]);
         d.tick(now + ACCEPT);
         assert_eq!(d.pane.did, ["start", "send a", "send note", "start"]);
@@ -1674,7 +2274,7 @@ mod tests {
         d.watch = false;
         d.prompt = Some("be helpful".into());
         let t = Instant::now();
-        d.on(Message::Wake("note".into()), t);
+        d.on(wake("note"), t);
         d.tick(t + LOOK);
         assert!(d.pane.did.is_empty());
         assert!(d.notes.is_empty());
@@ -1685,7 +2285,7 @@ mod tests {
     fn a_notice_with_no_instructions_for_a_fresh_director_is_dropped() {
         let (mut d, incoming) = director();
         let t = Instant::now();
-        d.on(Message::Wake("note".into()), t);
+        d.on(wake("note"), t);
         assert!(d.pane.did.is_empty());
         assert!(d.notes.is_empty());
         assert_eq!(incoming.try_iter().count(), 0);
@@ -1750,9 +2350,9 @@ mod tests {
             json!({ "hook_event_name": "PreToolUse", "tool_name": name,
                     "tool_input": { "app": "Safari" } })
         };
-        hook(&mut d, tool("mcp__earshot__open_app"), t);
+        hook(&mut d, tool("mcp__huss__open_app"), t);
         d.on(Message::Acted, t);
-        hook(&mut d, tool("mcp__earshot__report_status"), t);
+        hook(&mut d, tool("mcp__huss__report_status"), t);
         hook(&mut d, stop("Safari is open."), t);
         assert_eq!(
             incoming.try_iter().collect::<Vec<_>>(),
@@ -1764,7 +2364,7 @@ mod tests {
                 Event::Activity {
                     id: 1,
                     activity: Activity::Began(
-                        feed::step("", "mcp__earshot__open_app", &json!({ "app": "Safari" }))
+                        feed::step("", "mcp__huss__open_app", &json!({ "app": "Safari" }))
                             .unwrap()
                     ),
                 },
@@ -1841,8 +2441,35 @@ mod tests {
         assert_eq!(d.pane.did, ["start", "send a"]);
         hook(&mut d, submit(), t);
         say(&mut d, 3, "c", t);
-        assert_eq!(d.pane.did[2..], ["send b", "send c"]);
-        assert_eq!(incoming.try_iter().count(), 0);
+        assert_eq!(
+            d.pane.did[2..],
+            ["send b [command 2]", "send c [command 3]"]
+        );
+        assert_eq!(
+            incoming.try_iter().collect::<Vec<_>>(),
+            [
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Waiting,
+                    line: "Queued: b".into()
+                },
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Working,
+                    line: "Working on: b".into()
+                },
+                Event::CommandDot {
+                    id: 3,
+                    state: DotState::Waiting,
+                    line: "Queued: c".into()
+                },
+                Event::CommandDot {
+                    id: 3,
+                    state: DotState::Working,
+                    line: "Working on: c".into()
+                },
+            ]
+        );
         // Without a word of them in the transcript, they are the next turn, both of them.
         hook(&mut d, stop("One."), t);
         assert_eq!(d.current.load(Ordering::SeqCst), 2);
@@ -1851,7 +2478,17 @@ mod tests {
             incoming.try_iter().collect::<Vec<_>>(),
             [
                 done(1, Finished::Nothing("One.".into())),
+                Event::CommandDot {
+                    id: 3,
+                    state: DotState::Done,
+                    line: "Two.".into()
+                },
                 done(3, Finished::Acted),
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Done,
+                    line: "Two.".into()
+                },
                 done(2, Finished::Nothing("Two.".into())),
             ]
         );
@@ -1866,7 +2503,8 @@ mod tests {
         ready(&mut d, t);
         hook(&mut d, submit(), t);
         say(&mut d, 2, "b", t);
-        assert_eq!(d.pane.did, ["start", "send a", "send b"]);
+        assert_eq!(d.pane.did, ["start", "send a", "send b [command 2]"]);
+        let _ = incoming.try_iter().count();
         d.on(Message::SendNow, t);
         assert_eq!(d.pane.did.last().map(String::as_str), Some("send now"));
         // The click is not a command of its own.
@@ -1885,7 +2523,10 @@ mod tests {
         ready(&mut d, t);
         assert_eq!(d.pane.did, ["start", "send a"]);
         hook(&mut d, submit(), t);
-        assert_eq!(d.pane.did, ["start", "send a", "send b", "send now"]);
+        assert_eq!(
+            d.pane.did,
+            ["start", "send a", "send b [command 2]", "send now"]
+        );
     }
 
     #[test]
@@ -1907,20 +2548,22 @@ mod tests {
 
     #[test]
     fn a_queued_command_that_joined_the_turn_ends_with_it() {
-        let path = std::env::temp_dir().join(format!("earshot-queue-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("huss-queue-{}", std::process::id()));
         let note = |operation: &str, content: Option<&str>| {
             json!({ "type": "queue-operation", "operation": operation, "content": content })
                 .to_string()
                 + "\n"
         };
+        let b = queued_message(2, "b");
+        let c = queued_message(3, "c");
         let log =
-            note("enqueue", Some("b")) + &note("remove", Some("b")) + &note("enqueue", Some("c"));
+            note("enqueue", Some(&b)) + &note("remove", Some(&b)) + &note("enqueue", Some(&c));
         let prompt = json!({ "type": "user", "promptId": "p1", "message": { "content": "a" } });
-        let user = json!({ "type": "user", "promptId": "p2", "message": { "content": "c" } });
+        let user = json!({ "type": "user", "promptId": "p2", "message": { "content": c } });
         std::fs::write(&path, format!("{prompt}\n{log}{user}\n")).unwrap();
-        assert!(joined(&log, "b") && !joined(&log, "c"));
-        assert_eq!(prompt_of(&path, "c").as_deref(), Some("p2"));
-        assert_eq!(prompt_of(&path, "b"), None);
+        assert!(joined(&log, &b) && !joined(&log, &c));
+        assert_eq!(prompt_of(&path, &c).as_deref(), Some("p2"));
+        assert_eq!(prompt_of(&path, &b), None);
 
         let (mut d, incoming) = director();
         let t = Instant::now();
@@ -1936,6 +2579,31 @@ mod tests {
         assert_eq!(
             incoming.try_iter().collect::<Vec<_>>(),
             [
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Waiting,
+                    line: "Queued: b".into()
+                },
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Working,
+                    line: "Working on: b".into()
+                },
+                Event::CommandDot {
+                    id: 3,
+                    state: DotState::Waiting,
+                    line: "Queued: c".into()
+                },
+                Event::CommandDot {
+                    id: 3,
+                    state: DotState::Working,
+                    line: "Working on: c".into()
+                },
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Done,
+                    line: "Both.".into()
+                },
                 done(2, Finished::Acted),
                 done(1, Finished::Nothing("Both.".into()))
             ]
@@ -1944,12 +2612,13 @@ mod tests {
         d.tick(t + LOOK);
         let run = d.run.as_ref().unwrap();
         assert_eq!((run.id, &*run.transcript.as_ref().unwrap().1), (3, "p2"));
+        assert_eq!(run.text, c);
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn a_queue_note_from_an_earlier_turn_does_not_count_as_joined() {
-        let path = std::env::temp_dir().join(format!("earshot-turns-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("huss-turns-{}", std::process::id()));
         let line = |value: Value| value.to_string() + "\n";
         let user = |prompt: &str, text: &str| {
             line(json!({ "type": "user", "promptId": prompt, "message": { "content": text } }))
@@ -1970,7 +2639,7 @@ mod tests {
 
     #[test]
     fn a_queued_command_that_joined_a_long_turn_ends_with_it() {
-        let path = std::env::temp_dir().join(format!("earshot-long-turn-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("huss-long-turn-{}", std::process::id()));
         let note = |operation: &str, content: Option<&str>| {
             json!({ "type": "queue-operation", "operation": operation, "content": content })
                 .to_string()
@@ -1984,8 +2653,9 @@ mod tests {
         // The queued command joined at the start of the turn, and the turn then wrote far more
         // than the end of the transcript that is read for a running one.
         let filler = format!("{}\n", "x".repeat(TAIL as usize + 1024));
+        let b = queued_message(2, "b");
         let log =
-            user("p1", "a") + &note("enqueue", Some("b")) + &note("remove", Some("b")) + &filler;
+            user("p1", "a") + &note("enqueue", Some(&b)) + &note("remove", Some(&b)) + &filler;
         std::fs::write(&path, log).unwrap();
         let (mut d, incoming) = director();
         let t = Instant::now();
@@ -2000,6 +2670,21 @@ mod tests {
         assert_eq!(
             incoming.try_iter().collect::<Vec<_>>(),
             [
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Waiting,
+                    line: "Queued: b".into()
+                },
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Working,
+                    line: "Working on: b".into()
+                },
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Done,
+                    line: "Both.".into()
+                },
                 done(2, Finished::Acted),
                 done(1, Finished::Nothing("Both.".into()))
             ]
@@ -2017,17 +2702,46 @@ mod tests {
         assert_eq!(d.pane.did, ["start", "send a"]);
         d.pane.screen = String::new();
         d.tick(t + 2 * LOOK);
-        assert_eq!(d.pane.did, ["start", "send a", "send b"]);
+        assert_eq!(d.pane.did, ["start", "send a", "send b [command 2]"]);
     }
 
     #[test]
     fn one_that_was_never_typed_goes_out_after_the_turn() {
-        let (mut d, _incoming, t) = accepted();
+        let (mut d, incoming, t) = accepted();
         d.pane.screen = "❯ 1. Yes".into();
         say(&mut d, 2, "b", t);
+        // It has no tag in the window yet, so there is nothing to answer on its own.
+        d.on(
+            Message::Answered {
+                command: 2,
+                answer: "Too early.".into(),
+            },
+            t,
+        );
+        let waiting: Vec<_> = incoming.try_iter().collect();
+        assert_eq!(
+            waiting,
+            [Event::CommandDot {
+                id: 2,
+                state: DotState::Waiting,
+                line: "Queued: b".into()
+            }]
+        );
         hook(&mut d, stop(""), t);
         assert_eq!(d.pane.did, ["start", "send a", "send b"]);
         assert!(!d.run.as_ref().unwrap().accepted);
+        let events: Vec<_> = incoming.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Working,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -2035,10 +2749,28 @@ mod tests {
         let (mut d, incoming, t) = accepted();
         say(&mut d, 2, "b", t);
         say(&mut d, 3, "Stop.", t);
-        assert_eq!(d.pane.did, ["start", "send a", "send b", "interrupt 1"]);
+        assert_eq!(
+            d.pane.did,
+            ["start", "send a", "send b [command 2]", "interrupt 1"]
+        );
         assert_eq!(
             incoming.try_iter().collect::<Vec<_>>(),
             [
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Waiting,
+                    line: "Queued: b".into()
+                },
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Working,
+                    line: "Working on: b".into()
+                },
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Failed,
+                    line: "Stopped".into()
+                },
                 done(2, Finished::Acted),
                 done(3, Finished::Acted),
                 done(1, Finished::Nothing("Stopped".into())),
@@ -2050,6 +2782,59 @@ mod tests {
         assert_eq!(d.pane.did[4..], ["send d", "stop"]);
         say(&mut d, 6, "e", t);
         assert_eq!(d.pane.did.last().unwrap(), "start");
+    }
+
+    #[test]
+    fn saying_stop_ends_the_operator_too() {
+        let (mut d, incoming, t) = accepted();
+        let operator = Operator::new(
+            vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+            channel().0,
+        );
+        d.operator = operator.clone();
+        operator.start("Open Settings", 1, |_| {}).unwrap();
+        assert_eq!(operator.running(), Some(1));
+        say(&mut d, 2, "Stop.", t);
+        assert_eq!(d.pane.did.last().unwrap(), "interrupt 0");
+        assert_eq!(
+            incoming.try_iter().collect::<Vec<_>>(),
+            [
+                done(2, Finished::Acted),
+                done(1, Finished::Nothing("Stopped".into())),
+            ]
+        );
+        let started = Instant::now();
+        while operator.running().is_some() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(operator.running(), None);
+    }
+
+    #[test]
+    fn saying_stop_ends_the_operator_even_without_a_turn() {
+        let (mut d, incoming) = director();
+        let t = Instant::now();
+        let operator = Operator::new(
+            vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+            channel().0,
+        );
+        d.operator = operator.clone();
+        operator.start("Open Settings", 9, |_| {}).unwrap();
+        assert_eq!(operator.running(), Some(1));
+        say(&mut d, 1, "Stop.", t);
+        assert!(d.pane.did.is_empty());
+        assert_eq!(
+            incoming.try_iter().collect::<Vec<_>>(),
+            [done(1, Finished::Nothing("Stopped".into()))]
+        );
+        let started = Instant::now();
+        while operator.running().is_some() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(operator.running(), None);
+        // With nothing to stop, "stop" is an ordinary command.
+        say(&mut d, 2, "Stop.", t);
+        assert_eq!(d.pane.did.first().unwrap(), "start");
     }
 
     #[test]
@@ -2138,7 +2923,7 @@ mod tests {
 
     #[test]
     fn an_interrupt_in_the_window_is_read_from_the_transcript() {
-        let path = std::env::temp_dir().join(format!("earshot-transcript-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("huss-transcript-{}", std::process::id()));
         let entry = |prompt: &str, text: &str| {
             let message = json!({ "content": [{ "type": "text", "text": text }] });
             json!({ "type": "user", "promptId": prompt, "message": message }).to_string() + "\n"
@@ -2196,7 +2981,7 @@ mod tests {
     }
 
     #[test]
-    fn the_director_is_a_full_session_with_earshots_tools_and_pageboy_when_installed() {
+    fn the_director_is_a_full_session_with_husss_tools_and_pageboy_when_installed() {
         let path = Path::new;
         let args = director_args(
             &["--model".into(), "glm-5.4".into()],
@@ -2216,7 +3001,12 @@ mod tests {
             assert!(!args.contains(&limit.to_owned()), "{limit}");
         }
         for tool in TOOLS {
-            assert!(after("--allowedTools").contains(&format!("mcp__earshot__{tool}")));
+            let expected = format!("mcp__huss__{tool}");
+            if tool == OPERATE_TOOL {
+                assert!(!after("--allowedTools").contains(&expected));
+            } else {
+                assert!(after("--allowedTools").contains(&expected));
+            }
         }
         assert!(!after("--allowedTools").contains("mcp__pageboy__"));
         assert!(!after("--allowedTools").contains("mcp__cue__"));
@@ -2228,11 +3018,13 @@ mod tests {
             Tools {
                 chrome: true,
                 cue: false,
+                operator: false,
             },
         );
         let allowed = &args[args.iter().position(|a| a == "--allowedTools").unwrap() + 1];
         assert!(allowed.split(',').any(|tool| tool == CHROME_TOOLS));
         assert!(!allowed.contains("mcp__cue__"));
+        assert!(!allowed.contains("operate_mac"));
         let args = director_args(
             &[],
             path("/d/mcp.json"),
@@ -2241,11 +3033,32 @@ mod tests {
             Tools {
                 chrome: false,
                 cue: true,
+                operator: false,
             },
         );
         let allowed = &args[args.iter().position(|a| a == "--allowedTools").unwrap() + 1];
         assert!(allowed.split(',').any(|tool| tool == CUE_TOOLS));
         assert!(!allowed.contains("mcp__pageboy__"));
+        assert!(!allowed.contains("operate_mac"));
+        let args = director_args(
+            &[],
+            path("/d/mcp.json"),
+            path("/d/prompt.md"),
+            path("/d/settings.json"),
+            Tools {
+                chrome: false,
+                cue: false,
+                operator: true,
+            },
+        );
+        let allowed = &args[args.iter().position(|a| a == "--allowedTools").unwrap() + 1];
+        assert!(
+            allowed
+                .split(',')
+                .any(|tool| tool == "mcp__huss__operate_mac")
+        );
+        assert!(!allowed.contains("mcp__pageboy__"));
+        assert!(!allowed.contains("mcp__cue__"));
     }
 
     #[test]
@@ -2264,7 +3077,7 @@ mod tests {
 
     #[test]
     fn the_hooks_run_this_program() {
-        let settings = hook_settings(Path::new("/Apps/It's/earshot"));
+        let settings = hook_settings(Path::new("/Apps/It's/huss"));
         for event in [
             "UserPromptSubmit",
             "PreToolUse",
@@ -2275,9 +3088,24 @@ mod tests {
         ] {
             assert_eq!(
                 settings["hooks"][event][0]["hooks"][0]["command"],
-                "'/Apps/It'\\''s/earshot' hook"
+                "'/Apps/It'\\''s/huss' hook"
             );
         }
+    }
+
+    #[test]
+    fn the_director_compacts_earlier_than_the_full_context() {
+        let settings = hook_settings(Path::new("/Apps/huss"));
+        assert_eq!(settings["autoCompactEnabled"], true);
+        assert_eq!(
+            settings["autoCompactWindow"].as_u64(),
+            Some(COMPACT_WINDOW as u64)
+        );
+        assert!(
+            (100_000..262_144).contains(&COMPACT_WINDOW),
+            "{}",
+            COMPACT_WINDOW
+        );
     }
 
     #[test]

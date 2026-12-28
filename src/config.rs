@@ -1,5 +1,7 @@
-//! `~/.config/earshot/config.toml`. Every key is optional, and so is the file.
+//! `~/.config/huss/config.toml`. Every key is optional, and so is the file.
 
+use crate::command::resolve_program;
+use crate::legacy;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -21,6 +23,60 @@ pub struct Config {
     pub activity_feed: bool,
     /// Settings for voice commands (hold right Shift).
     pub commands: Commands,
+    /// Settings for the live monitor (tap right Option twice).
+    pub monitor: Monitor,
+    /// Inline ghost-text suggestions in the box to type to the director. Off unless turned on.
+    pub autocomplete: Autocomplete,
+}
+
+/// Inline suggestions in the box to type to the director: after a short pause in typing, the
+/// next few words are asked of this small, quick model and shown as grey ghost text.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Autocomplete {
+    /// Off unless true.
+    pub enabled: bool,
+    /// The model that suggests the next few words. It has to answer quickly and without thinking.
+    pub model: String,
+    /// A server that speaks the Anthropic Messages API and takes the key as a bearer token. Empty
+    /// means none: nothing is sent.
+    pub url: String,
+    /// The file that holds its key.
+    pub key_file: String,
+}
+
+impl Default for Autocomplete {
+    fn default() -> Self {
+        Autocomplete {
+            enabled: false,
+            model: "deepseek-v4.1-flash-low".into(),
+            url: String::new(),
+            key_file: "~/.config/huss/key".into(),
+        }
+    }
+}
+
+/// Where the live monitor sends what was said, for its answers.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Monitor {
+    /// The model that answers. It has to be quick, and to read pictures.
+    pub model: String,
+    /// A server that speaks the Anthropic Messages API and takes the key as a bearer token. Empty
+    /// means none: nothing is sent.
+    pub url: String,
+    /// The file that holds its key.
+    pub key_file: String,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        Monitor {
+            model: "deepseek-v4.1-flash-low".into(),
+            url: String::new(),
+            key_file: "~/.config/huss/key".into(),
+        }
+    }
 }
 
 /// Where a new Claude session is started.
@@ -34,7 +90,7 @@ pub enum Launcher {
     Ghostty,
 }
 
-/// Settings for the command router. All have defaults that work with Roost on this Mac.
+/// Settings for the command router. All have defaults.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Commands {
@@ -54,8 +110,12 @@ pub struct Commands {
     pub pageboy_command: Vec<String>,
     /// The program and arguments for cue's MCP server, which gives the voice director its
     /// computer-use tools for the front window of any app. Empty turns them off; they are added
-    /// only if it is installed.
+    /// only if it is installed. With the default, `caddy mcp` is preferred when caddy is
+    /// installed, else `cue mcp`.
     pub cue_command: Vec<String>,
+    /// The program and arguments for the Mac operator that `operate_mac` starts; `--goal` and
+    /// the goal are added. Empty turns the operator off; it is available only if it is installed.
+    pub operator_command: Vec<String>,
     /// How a Claude session is started: "tmux" (the default) or "ghostty".
     pub claude_launcher: Launcher,
     /// Name of the tmux session the "tmux" launcher puts split panes in.
@@ -74,6 +134,8 @@ impl Default for Config {
             input_device: "built-in".into(),
             activity_feed: true,
             commands: Commands::default(),
+            monitor: Monitor::default(),
+            autocomplete: Autocomplete::default(),
         }
     }
 }
@@ -82,15 +144,19 @@ impl Default for Commands {
     fn default() -> Self {
         Commands {
             roots: vec![
-                "~/Documents/05-dev".into(),
-                "~/Documents/03-cerulean".into(),
+                "~/Developer".into(),
+                "~/Projects".into(),
+                "~/Code".into(),
+                "~/dev".into(),
+                "~/src".into(),
             ],
             raycast_roots: Vec::new(),
             folders: BTreeMap::new(),
             claude_command: vec!["claude-roost".into()],
             director_command: Vec::new(),
             pageboy_command: vec!["pageboy".into(), "mcp".into()],
-            cue_command: vec!["cue".into(), "mcp".into()],
+            cue_command: vec!["caddy".into(), "mcp".into()],
+            operator_command: vec!["caddy".into(), "operate".into(), "--json".into()],
             claude_launcher: Launcher::Tmux,
             tmux_session: "claude".into(),
             watch_sessions: true,
@@ -99,6 +165,15 @@ impl Default for Commands {
 }
 
 impl Commands {
+    /// Without the default `claude-roost` on this Mac, plain `claude` takes its place.
+    fn settle(&mut self, installed: impl Fn(&str) -> bool) {
+        if self.claude_command == Commands::default().claude_command
+            && !installed(&self.claude_command[0])
+        {
+            self.claude_command = vec!["claude".into()];
+        }
+    }
+
     /// The program and arguments that start the voice director.
     pub fn director(&self) -> &[String] {
         if self.director_command.is_empty() {
@@ -133,6 +208,10 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(e.to_string()),
         }
+        .map(|mut config| {
+            config.commands.settle(|program| resolve_program(program).is_ok());
+            config
+        })
     }
 
     /// The vocabulary as the text the model is given as context, or `None` without any.
@@ -153,8 +232,8 @@ fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_default()
 }
 
-fn path() -> PathBuf {
-    home().join(".config/earshot/config.toml")
+pub fn path() -> PathBuf {
+    legacy::folder(&home().join(".config")).join("config.toml")
 }
 
 /// `input` with a leading `~` replaced by the home folder.
@@ -168,9 +247,17 @@ pub fn expand(input: &str) -> PathBuf {
     }
 }
 
-/// Where the model file lives.
+/// Where the model files and everything Huss keeps live.
 pub fn data_dir() -> PathBuf {
-    home().join("Library/Application Support/earshot")
+    legacy::folder(&home().join("Library/Application Support"))
+}
+
+/// Takes over the settings and data from before Huss had its name.
+pub fn migrate() -> Result<(), String> {
+    legacy::migrate(
+        &home().join("Library/Application Support"),
+        &home().join(".config"),
+    )
 }
 
 #[cfg(test)]
@@ -187,11 +274,17 @@ mod tests {
         assert_eq!(config.commands.claude_command, ["claude-roost"]);
         assert_eq!(config.commands.director(), ["claude-roost"]);
         assert_eq!(config.commands.pageboy_command, ["pageboy", "mcp"]);
-        assert_eq!(config.commands.cue_command, ["cue", "mcp"]);
+        assert_eq!(config.commands.cue_command, ["caddy", "mcp"]);
+        assert_eq!(
+            config.commands.operator_command,
+            ["caddy", "operate", "--json"]
+        );
         assert_eq!(config.commands.claude_launcher, Launcher::Tmux);
+        assert_eq!(config.autocomplete, Autocomplete::default());
+        assert!(!config.autocomplete.enabled);
         assert_eq!(config.commands.tmux_session, "claude");
         assert!(config.commands.watch_sessions);
-        assert_eq!(config.commands.roots.len(), 2);
+        assert_eq!(config.commands.roots.len(), 5);
         assert!(config.commands.raycast_roots.is_empty());
         assert_eq!(
             config.commands.raycast_paths(),
@@ -222,6 +315,7 @@ mod tests {
              director_command = [\"/opt/bin/fast\"]\n\
              pageboy_command = [\"/opt/bin/pageboy\", \"mcp\"]\n\
              cue_command = [\"/opt/bin/cue\", \"mcp\"]\n\
+             operator_command = [\"/opt/bin/caddy\", \"operate\", \"--json\"]\n\
              claude_launcher = \"ghostty\"\n\
              tmux_session = \"work\"\n\
              watch_sessions = false\n\
@@ -242,9 +336,26 @@ mod tests {
         assert_eq!(config.commands.director(), ["/opt/bin/fast"]);
         assert_eq!(config.commands.pageboy_command, ["/opt/bin/pageboy", "mcp"]);
         assert_eq!(config.commands.cue_command, ["/opt/bin/cue", "mcp"]);
+        assert_eq!(
+            config.commands.operator_command,
+            ["/opt/bin/caddy", "operate", "--json"]
+        );
         assert_eq!(config.commands.claude_launcher, Launcher::Ghostty);
         assert_eq!(config.commands.tmux_session, "work");
         assert!(!config.commands.watch_sessions);
+    }
+
+    #[test]
+    fn plain_claude_stands_in_for_a_roost_that_is_not_there() {
+        let mut commands = Commands::default();
+        commands.settle(|_| true);
+        assert_eq!(commands.claude_command, ["claude-roost"]);
+        commands.settle(|_| false);
+        assert_eq!(commands.director(), ["claude"]);
+        // A command the user chose is never swapped for another.
+        commands.claude_command = vec!["claude-roost".into(), "--model".into(), "x".into()];
+        commands.settle(|_| false);
+        assert_eq!(commands.claude_command.len(), 3);
     }
 
     #[test]
@@ -267,5 +378,27 @@ mod tests {
         );
         assert_eq!(expand("/tmp/a"), PathBuf::from("/tmp/a"));
         assert_eq!(expand("relative/a"), PathBuf::from("relative/a"));
+    }
+
+    #[test]
+    fn suggestions_are_off_until_turned_on() {
+        let config =
+            Config::parse("[autocomplete]\nenabled = true\nmodel = \"glm-5.4-low\"").unwrap();
+        assert!(config.autocomplete.enabled);
+        assert_eq!(config.autocomplete.model, "glm-5.4-low");
+        assert_eq!(config.autocomplete.url, Autocomplete::default().url);
+        assert_eq!(
+            config.autocomplete.key_file,
+            Autocomplete::default().key_file
+        );
+        assert!(Config::parse("[autocomplete]\nsecret = \"x\"").is_err());
+    }
+
+    #[test]
+    fn the_monitor_can_be_pointed_at_another_model() {
+        let config = Config::parse("[monitor]\nmodel = \"other\"").unwrap();
+        assert_eq!(config.monitor.model, "other");
+        assert_eq!(config.monitor.url, Monitor::default().url);
+        assert!(Config::parse("[monitor]\nkey = \"x\"").is_err());
     }
 }

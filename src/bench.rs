@@ -1,4 +1,4 @@
-//! `earshot bench`: times release to inserted text, into a window of its own.
+//! `huss bench`: times release to inserted text, into a window of its own.
 
 use crate::audio::read_wav;
 use crate::config::Config;
@@ -36,7 +36,8 @@ fn measure(wav: &str, runs: usize) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
     let config = Config::load()?;
     let samples = read_wav(wav)?;
-    let mut model = Model::load(config.prompt())?;
+    let prompt = config.prompt();
+    let mut model = Model::load(prompt.clone())?;
     let replacements: Vec<_> = config.replacements.into_iter().collect();
     let app = NSApplication::sharedApplication(mtm);
     let (window, view) = window(&app, mtm);
@@ -50,7 +51,8 @@ fn measure(wav: &str, runs: usize) -> Result<(), String> {
         view.setString(ns_string!(""));
         let released = Instant::now();
         let raw = model.transcribe(&samples)?;
-        let text = text::finish(&raw, &replacements).ok_or("no speech in the file")?;
+        let text =
+            text::finish(&raw, &replacements, prompt.as_deref()).ok_or("no speech in the file")?;
         let transcribed = released.elapsed();
         insert(&text, front_app(), mtm).map_err(|p| p.message())?;
         if !pump(&app, PASTE_TIMEOUT, || view.string().length() > 0) {
@@ -134,7 +136,7 @@ fn window(
         )
     };
     unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitle(&NSString::from_str("Earshot bench, hands off"));
+    window.setTitle(&NSString::from_str("Huss bench, hands off"));
     let view = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
     window.setContentView(Some(&view));
     app.finishLaunching();

@@ -11,6 +11,7 @@ use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{CALayer, CATransaction};
 use std::f64::consts::PI;
+use std::time::Instant;
 
 /// Capsule width while listening, the full waveform around its bars.
 pub const FULL: f64 = CAPSULE_WIDTH;
@@ -64,6 +65,10 @@ pub const BLOB_HOLD: f64 = 0.08;
 pub const VANISH: f64 = 0.16;
 /// The whole exit, from the dash returning to the pill gone.
 pub const EXIT: f64 = GATHER + BLOB_HOLD + VANISH;
+
+/// A typed message rises out of its box and dissolves once it is sent.
+const SENT: f64 = 0.2;
+const SENT_RISE: f64 = 22.0;
 
 /// The dash's size while processing: a short thin horizontal line.
 pub const LINE_WIDTH: f64 = 12.0;
@@ -154,6 +159,22 @@ pub fn leaving_text(position: f64, index: usize) -> f64 {
 /// How visible the content being replaced is.
 pub fn leaving_alpha(seconds: f64) -> f64 {
     1.0 - ease_out(seconds / LEAVE)
+}
+
+/// How far a message has risen, `seconds` after it was sent.
+pub fn sent_rise(seconds: f64) -> f64 {
+    SENT_RISE * ease_out(seconds / SENT)
+}
+
+/// How visible a message is, `seconds` after it was sent: whole at first, so its rise is seen.
+pub fn sent_alpha(seconds: f64) -> f64 {
+    1.0 - smooth(seconds / SENT)
+}
+
+/// How visible a capsule is that closes in `duration` seconds: it holds until it is well on its
+/// way in.
+pub fn fade_late(seconds: f64, duration: f64) -> f64 {
+    1.0 - smooth((seconds / duration - 0.25) / 0.75)
 }
 
 /// How visible the new content is: fully, by the time the capsule has its size.
@@ -316,6 +337,58 @@ pub fn exit_line_alpha(seconds: f64, from_label: bool) -> f64 {
     }
 }
 
+/// A value on its way from one place to another, read from the clock. Sent somewhere else, it goes
+/// on from where it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Track {
+    from: f64,
+    to: f64,
+    start: Instant,
+    time: f64,
+}
+
+impl Track {
+    /// At rest at `value`.
+    pub fn at(value: f64) -> Track {
+        Track {
+            from: value,
+            to: value,
+            start: Instant::now(),
+            time: 0.0,
+        }
+    }
+
+    /// Sets off for `to`, to be there in `time` seconds. On its way there already, it carries on.
+    pub fn go(&mut self, to: f64, time: f64) {
+        if to != self.to {
+            *self = Track {
+                from: self.now(),
+                to,
+                start: Instant::now(),
+                time,
+            };
+        }
+    }
+
+    pub fn now(&self) -> f64 {
+        self.after(self.start.elapsed().as_secs_f64())
+    }
+
+    /// Where it is `seconds` after it set off.
+    fn after(&self, seconds: f64) -> f64 {
+        settle(seconds, self.time, self.from, self.to)
+    }
+
+    /// Where it is going, or is.
+    pub fn end(&self) -> f64 {
+        self.to
+    }
+
+    pub fn moving(&self) -> bool {
+        self.from != self.to && self.start.elapsed().as_secs_f64() < self.time
+    }
+}
+
 /// The short glowing dash that glides across the capsule while transcribing and narrows into
 /// the dot at the end.
 pub struct Line {
@@ -423,6 +496,37 @@ mod tests {
         }
         assert_eq!((leaving_alpha(0.0), leaving_alpha(MORPH)), (1.0, 0.0));
         assert_eq!((arriving_alpha(0.0), arriving_alpha(MORPH)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn a_track_turns_around_where_it_is() {
+        let mut track = Track::at(40.0);
+        assert!(!track.moving());
+        assert_eq!(track.now(), 40.0);
+        track.go(440.0, 60.0);
+        assert!(track.moving());
+        assert_eq!((track.after(0.0), track.after(60.0)), (40.0, 440.0));
+        let start = track.start;
+        // The same place again does not start it over.
+        track.go(440.0, 60.0);
+        assert_eq!(track.start, start);
+        track.start -= std::time::Duration::from_secs(10);
+        let here = track.now();
+        track.go(40.0, 60.0);
+        assert!((track.from - here).abs() < 1.0 && here > 40.0);
+        track.go(100.0, 0.0);
+        assert_eq!(track.now(), 100.0);
+    }
+
+    #[test]
+    fn a_sent_message_rises_as_it_dissolves() {
+        assert_eq!((sent_rise(0.0), sent_alpha(0.0)), (0.0, 1.0));
+        assert_eq!((sent_rise(SENT), sent_alpha(SENT)), (SENT_RISE, 0.0));
+        // Most of the way up it can still be seen.
+        assert!(sent_rise(SENT * 0.4) > SENT_RISE / 2.0 && sent_alpha(SENT * 0.4) > 0.5);
+        // It is gone before the capsule has its new size.
+        const { assert!(SENT < MORPH) };
+        assert_eq!((fade_late(0.0, 0.2), fade_late(0.2, 0.2)), (1.0, 0.0));
     }
 
     #[test]

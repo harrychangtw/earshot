@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Digest of Earshot's recent voice commands, for the earshot-review skill. Only reads.
+"""Digest of Huss's recent voice commands, for the huss-review skill. Only reads.
 
 Usage: digest.py [DAYS]   (default 7)
 
@@ -14,7 +14,7 @@ import re
 import sys
 from pathlib import Path
 
-DATA = Path.home() / "Library/Application Support/earshot"
+DATA = Path.home() / "Library/Application Support/huss"
 UNABLE = re.compile(
     r"\b(can't|cannot|can not|unable to|no way to|don't have (a|any|the|access)|not able to)\b", re.I
 )
@@ -67,7 +67,7 @@ def turns(path):
             for block in content:
                 what = block.get("type")
                 if what == "tool_use":
-                    name = block["name"].replace("mcp__earshot__", "").replace("mcp__", "")
+                    name = block["name"].replace("mcp__huss__", "").replace("mcp__earshot__", "").replace("mcp__", "")
                     calls[block["id"]] = name, block.get("input") or {}
                     turn["calls"].append(name)
                 elif what == "tool_result":
@@ -86,9 +86,11 @@ def turns(path):
 def main():
     days = float(sys.argv[1]) if len(sys.argv) > 1 else 7
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
-    folder = re.sub(r"[^A-Za-z0-9]", "-", str(DATA / "director"))
+    # Also from before the rename, when the folder was called earshot.
+    folders = [re.sub(r"[^A-Za-z0-9]", "-", str(DATA.with_name(n) / "director")) for n in ("huss", "earshot")]
     # Whichever login the director runs under, which need not be the one reviewing it.
-    files = sorted(Path.home().glob(f".claude*/projects/{folder}/*.jsonl"), key=lambda p: p.stat().st_mtime)
+    files = [p for folder in folders for p in Path.home().glob(f".claude*/projects/{folder}/*.jsonl")]
+    files.sort(key=lambda p: p.stat().st_mtime)
     files = [p for p in files if p.stat().st_mtime >= since.timestamp()]
     print(f"# Director commands, last {days:g} days ({len(files)} transcripts)")
     tools, failed, flags = collections.Counter(), collections.Counter(), collections.Counter()

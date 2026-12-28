@@ -1,4 +1,4 @@
-//! The keyboard event tap behind the talk key. It lives in this process only, so when earshot
+//! The keyboard event tap behind the talk key. It lives in this process only, so when huss
 //! quits or crashes the keys work as before with nothing to undo.
 #![allow(non_upper_case_globals)]
 
@@ -9,33 +9,104 @@ use crate::hotkey::{
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 /// The keys that belong to the card on the capsule, and do not reach the focused app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardKeys {
     /// No card is up.
     None,
-    /// A question: 1 to 9, the arrows, Enter and Esc answer it.
-    Question,
     /// A reply: Esc dismisses it, and the user types on in the app.
     Reply,
+    /// A question with this many options: their numbers, the arrows, Enter and Esc answer it. With
+    /// no options only Esc is the card's.
+    Question(u8),
 }
 
-static CARD_KEYS: AtomicU8 = AtomicU8::new(CardKeys::None as u8);
+impl CardKeys {
+    fn pack(self) -> u8 {
+        match self {
+            CardKeys::None => 0,
+            CardKeys::Reply => 1,
+            CardKeys::Question(options) => options.saturating_add(2),
+        }
+    }
+
+    fn unpack(packed: u8) -> CardKeys {
+        match packed {
+            0 => CardKeys::None,
+            1 => CardKeys::Reply,
+            more => CardKeys::Question(more - 2),
+        }
+    }
+}
+
+/// How long the keyboard must have been quiet for a key to be meant for a question. One that comes
+/// up in the middle of a sentence is not answered by the rest of that sentence.
+const TYPING: Duration = Duration::from_millis(700);
+
+static CARD_KEYS: AtomicU8 = AtomicU8::new(0);
 
 /// Tells the tap which card is up.
 pub fn set_card_keys(keys: CardKeys) {
-    CARD_KEYS.store(keys as u8, Ordering::SeqCst);
+    CARD_KEYS.store(keys.pack(), Ordering::SeqCst);
 }
 
-/// The key for the card on the capsule, out of all keys typed.
-fn card_key(key: u16, card: u8) -> Option<AnswerKey> {
-    answer_key(key).filter(|key| {
-        card == CardKeys::Question as u8
-            || (card == CardKeys::Reply as u8 && *key == AnswerKey::Escape)
+/// The box to type to the director has the keyboard.
+static COMPOSING: AtomicBool = AtomicBool::new(false);
+
+/// Tells the tap whether the user is typing to the director: every key is then the box's.
+pub fn set_composing(composing: bool) {
+    COMPOSING.store(composing, Ordering::SeqCst);
+}
+
+/// The key for the card on the capsule, out of all keys typed. One with another modifier held in
+/// `flags` is a shortcut of the app's, such as Command + 1 for its first tab.
+fn card_key(key: u16, flags: u64, card: CardKeys) -> Option<AnswerKey> {
+    let modifiers = kCGEventFlagMaskControl
+        | kCGEventFlagMaskCommand
+        | NX_DEVICELALTKEYMASK
+        | NX_DEVICERALTKEYMASK;
+    if flags & modifiers != 0 {
+        return None;
+    }
+    answer_key(key).filter(|key| match (card, key) {
+        (CardKeys::None, _) => false,
+        (_, AnswerKey::Escape) => true,
+        (CardKeys::Reply, _) => false,
+        (CardKeys::Question(options), AnswerKey::Digit(digit)) => *digit <= options,
+        (CardKeys::Question(options), _) => options > 0,
     })
+}
+
+/// Tells keys meant for a card from those of a sentence the user is in the middle of.
+#[derive(Debug, Default)]
+struct Typing {
+    /// When the user last typed something into the app.
+    last: Option<Instant>,
+    /// The card's key that is down: its release is the card's too.
+    held: Option<u16>,
+}
+
+impl Typing {
+    /// Whether key `key`, which would answer the card, does so at `at`, rather than going on with
+    /// what the user is typing.
+    fn answers(&mut self, key: u16, answer: AnswerKey, at: Instant) -> bool {
+        let typing = self
+            .last
+            .is_some_and(|last| at.saturating_duration_since(last) < TYPING);
+        if typing && answer != AnswerKey::Escape {
+            return false;
+        }
+        self.held = Some(key);
+        true
+    }
+
+    /// Whether the release of `key` belongs to the card.
+    fn released(&mut self, key: u16) -> bool {
+        self.held.take_if(|held| *held == key).is_some()
+    }
 }
 
 /// The answer key `key` stands for, when a question is on screen.
@@ -70,7 +141,7 @@ pub type Sink = Box<dyn Fn(Command, Instant) + Send + Sync>;
 /// Stands for a mouse button among key codes, which end at 127.
 const MOUSE: u16 = u16::MAX;
 
-/// Marks the key events earshot posts itself, which the tap lets through unread.
+/// Marks the key events huss posts itself, which the tap lets through unread.
 pub const OWN_EVENT: i64 = 0x6561_7273;
 
 static SINK: OnceLock<Sink> = OnceLock::new();
@@ -78,6 +149,7 @@ static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 thread_local! {
     static HOTKEY: RefCell<Hotkey> = RefCell::new(Hotkey::default());
+    static TYPED: RefCell<Typing> = RefCell::new(Typing::default());
 }
 
 /// Whether Accessibility is granted, which the tap and pasting need.
@@ -88,6 +160,10 @@ pub fn trusted() -> bool {
 /// The key event `ty` as the hotkey reads it.
 fn input_of(ty: u32, key: u16, repeat: bool, flags: u64) -> Option<Input> {
     match ty {
+        // Hardware modifiers arrive as flagsChanged; a remapped or synthetic right Shift can come
+        // as ordinary key events, and still means the command key.
+        kCGEventKeyDown if key == RIGHT_SHIFT => Some(Input::Shift { down: true }),
+        kCGEventKeyUp if key == RIGHT_SHIFT => Some(Input::Shift { down: false }),
         kCGEventKeyDown => Some(Input::Down { key, repeat }),
         kCGEventKeyUp => Some(Input::Up { key }),
         kCGEventFlagsChanged if key == RIGHT_OPTION => Some(if flags & NX_DEVICERALTKEYMASK != 0 {
@@ -139,7 +215,8 @@ fn mouse_down() -> bool {
 }
 
 fn feed(input: Input, at: Instant) -> bool {
-    let verdict = HOTKEY.with_borrow_mut(|h| h.feed(input));
+    let composing = COMPOSING.load(Ordering::SeqCst);
+    let verdict = HOTKEY.with_borrow_mut(|h| h.feed_at(input, at, composing));
     send(verdict.command, at);
     verdict.swallow
 }
@@ -183,15 +260,30 @@ extern "C" fn on_event(_: *mut c_void, ty: u32, event: CGEventRef, _: *mut c_voi
     if mark == OWN_EVENT {
         return event;
     }
-    // While a card is on the capsule, its keys go to it instead of reaching the focused app. A
-    // held digit repeats without a new answer.
-    if let Some(answer) = card_key(key, CARD_KEYS.load(Ordering::SeqCst))
-        && (ty == kCGEventKeyDown || ty == kCGEventKeyUp)
-    {
-        if ty == kCGEventKeyDown && !repeat {
-            send(Some(Command::Answer(answer)), at);
-        }
+    // While a card is on the capsule, its keys go to it instead of reaching the focused app: their
+    // press, its repeats and its release, even when the card has gone by then.
+    if ty == kCGEventKeyUp && TYPED.with_borrow_mut(|typed| typed.released(key)) {
         return std::ptr::null_mut();
+    }
+    if ty == kCGEventKeyDown {
+        if repeat {
+            if TYPED.with_borrow(|typed| typed.held == Some(key)) {
+                return std::ptr::null_mut();
+            }
+        } else if !COMPOSING.load(Ordering::SeqCst)
+            && let Some(answer) = card_key(
+                key,
+                flags,
+                CardKeys::unpack(CARD_KEYS.load(Ordering::SeqCst)),
+            )
+        {
+            if TYPED.with_borrow_mut(|typed| typed.answers(key, answer, at)) {
+                send(Some(Command::Answer(answer)), at);
+                return std::ptr::null_mut();
+            }
+        } else if key != RIGHT_SHIFT {
+            TYPED.with_borrow_mut(|typed| typed.last = Some(at));
+        }
     }
     let input = match input_of(ty, key, repeat, flags) {
         // Pressed in the middle of a drag, Option belongs to the drag.
@@ -217,7 +309,7 @@ pub fn start(sink: Sink) -> bool {
     let _ = SINK.set(sink);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
-        .name("earshot-tap".into())
+        .name("huss-tap".into())
         .spawn(move || unsafe {
             let mask = (1u64 << kCGEventKeyDown)
                 | (1u64 << kCGEventKeyUp)
@@ -225,8 +317,10 @@ pub fn start(sink: Sink) -> bool {
                 | (1u64 << kCGEventLeftMouseDown)
                 | (1u64 << kCGEventRightMouseDown)
                 | (1u64 << kCGEventOtherMouseDown);
+            // At the HID head, ahead of every app and session tap, so Chrome or Meet cannot eat
+            // right Shift before huss sees it.
             let tap = CGEventTapCreate(
-                kCGSessionEventTap,
+                kCGHIDEventTap,
                 kCGHeadInsertEventTap,
                 kCGEventTapOptionDefault,
                 mask,
@@ -304,6 +398,15 @@ mod tests {
             Some(Input::Shift { down: true })
         );
         assert_eq!(input(RIGHT_SHIFT, 0), Some(Input::Shift { down: false }));
+        // A remapped or synthetic right Shift that arrives as key events still works.
+        assert_eq!(
+            input_of(kCGEventKeyDown, RIGHT_SHIFT, false, 0),
+            Some(Input::Shift { down: true })
+        );
+        assert_eq!(
+            input_of(kCGEventKeyUp, RIGHT_SHIFT, false, 0),
+            Some(Input::Shift { down: false })
+        );
         // Left Shift is an ordinary modifier key.
         assert_eq!(
             input(LEFT_SHIFT, NX_DEVICELSHIFTKEYMASK),
@@ -360,10 +463,50 @@ mod tests {
     #[test]
     fn a_reply_takes_only_esc_and_a_question_its_answers() {
         let (one, esc, a) = (18, 53, 0);
-        let on = |card: CardKeys| [one, esc, a].map(|key| card_key(key, card as u8));
+        let on = |card: CardKeys| {
+            assert_eq!(CardKeys::unpack(card.pack()), card);
+            [one, esc, a].map(|key| card_key(key, 0, card))
+        };
         let (digit, escape) = (Some(AnswerKey::Digit(1)), Some(AnswerKey::Escape));
         assert_eq!(on(CardKeys::None), [None, None, None]);
-        assert_eq!(on(CardKeys::Question), [digit, escape, None]);
+        assert_eq!(on(CardKeys::Question(2)), [digit, escape, None]);
         assert_eq!(on(CardKeys::Reply), [None, escape, None]);
+        // A question without options leaves the numbers, the arrows and Enter to the app.
+        assert_eq!(on(CardKeys::Question(0)), [None, escape, None]);
+        let (three, enter) = (20, 36);
+        assert_eq!(card_key(enter, 0, CardKeys::Question(0)), None);
+        assert_eq!(card_key(three, 0, CardKeys::Question(2)), None);
+        assert_eq!(
+            card_key(enter, 0, CardKeys::Question(2)),
+            Some(AnswerKey::Enter)
+        );
+    }
+
+    #[test]
+    fn a_shortcut_with_a_number_is_the_apps() {
+        for flags in [
+            kCGEventFlagMaskCommand,
+            kCGEventFlagMaskControl,
+            NX_DEVICELALTKEYMASK,
+        ] {
+            assert_eq!(card_key(18, flags, CardKeys::Question(4)), None);
+        }
+    }
+
+    #[test]
+    fn a_question_is_not_answered_by_the_rest_of_a_sentence() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut typing = Typing::default();
+        let enter = AnswerKey::Enter;
+        assert!(typing.answers(36, enter, at(0)), "nothing was being typed");
+        assert!(typing.released(36));
+        assert!(!typing.released(36), "only once");
+        typing.last = Some(at(1000));
+        assert!(!typing.answers(36, enter, at(1300)));
+        assert!(!typing.released(36), "the app gets the release as well");
+        // Esc is always the card's, and pressing again works once the sentence is over.
+        assert!(typing.answers(53, AnswerKey::Escape, at(1400)));
+        assert!(typing.answers(18, AnswerKey::Digit(1), at(1800)));
     }
 }

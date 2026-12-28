@@ -128,7 +128,7 @@ fn restore(count: isize) {
     put_back(&NSPasteboard::generalPasteboard(), saved);
 }
 
-/// Gives the old clipboard back now, because earshot is about to quit.
+/// Gives the old clipboard back now, because huss is about to quit.
 pub fn restore_now() {
     if let Some(saved) = SAVED.take() {
         put_back(&NSPasteboard::generalPasteboard(), saved);

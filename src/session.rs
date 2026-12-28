@@ -3,9 +3,10 @@
 
 use crate::ask::{Answer, Ask};
 use crate::audio::{SAMPLE_RATE, has_speech};
-use crate::director::stops;
 use crate::feed::Activity;
 use crate::hotkey::{AnswerKey, Command};
+use crate::monitor;
+use crate::reports::DotState;
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -78,8 +79,35 @@ pub enum Event {
     /// The director woke by itself for a notice about a session it started: what it said for the
     /// user. No spoken command owns it.
     Wake(Result<Finished, Problem>),
+    /// A queued command's lasting dot changed state, showing `line`.
+    CommandDot {
+        id: u64,
+        state: DotState,
+        line: String,
+    },
+    /// Command `id`, spoken while another ran, got its own answer from the director.
+    CommandAnswer {
+        id: u64,
+        answer: String,
+    },
+    /// A session's lasting dot changed state, from its record.
+    SessionDot {
+        id: String,
+        state: DotState,
+        line: String,
+    },
+    /// The Mac operator's lasting dot changed state.
+    OperatorDot {
+        id: u64,
+        state: DotState,
+        line: String,
+    },
     /// A Claude session asked the user a question.
     Ask(Ask),
+    /// Whoever asked question `.0` is gone or no longer wants to know.
+    AskGone(u64),
+    /// The user is, or is no longer, in the middle of a message to the director.
+    Drafting(bool),
     /// The director reported what it has just done, in one line.
     Report(String),
     /// A spoken answer to the question on screen was transcribed.
@@ -94,6 +122,12 @@ pub enum Event {
     Collapse,
     /// The user scrolled up on the capsule: open a folded reply card back to its full size.
     Expand,
+    /// The user sent `text` from the box: an answer to question `ask`, or a message to the
+    /// director.
+    Typed {
+        ask: Option<u64>,
+        text: String,
+    },
 }
 
 /// How a command finished.
@@ -139,7 +173,7 @@ impl Problem {
         match self {
             Problem::NoSpeech => "No speech heard".into(),
             Problem::MicrophoneDenied => {
-                "Microphone is off. System Settings > Privacy & Security > Microphone: turn on Earshot"
+                "Microphone is off. System Settings > Privacy & Security > Microphone: turn on Huss"
                     .into()
             }
             Problem::ModelMissing => format!(
@@ -194,6 +228,8 @@ pub enum Status {
     Question(QuestionView),
     /// What the director said, on a card that stays until it is dismissed or answered, or its time is up.
     Reply(ReplyView),
+    /// The live monitor is on and nothing else is: that it listens, or its latest answer.
+    Monitor(monitor::View),
 }
 
 /// Everything a session does to the world.
@@ -214,15 +250,24 @@ pub trait Stage {
     fn open_answer(&mut self, id: u64) -> Result<(), Problem> {
         self.open(id)
     }
+    /// Opens the box to type in: an answer to question `ask`, or a message to the director. If it
+    /// is open for that already, closes it. `draft` takes the place of what was typed before.
+    fn compose(&mut self, _ask: Option<u64>, _draft: Option<String>) {}
+    /// Starts the live monitor, or finishes the one that runs.
+    fn monitor(&mut self) -> Result<(), Problem> {
+        Ok(())
+    }
     /// Hands `answer` back to whoever asked question `ask_id`.
     fn answer(&mut self, _ask_id: u64, _answer: Answer) {}
     fn show(&mut self, status: Status);
     /// Shows a director's one-line report beside the pill, whatever the pill is doing.
     fn report(&mut self, _text: String) {}
-    /// Shows a dot for a command queued while another is under way, which clicks to send it now.
-    fn queued(&mut self, text: &str) {
-        self.report(format!("Queued: {text}"));
-    }
+    /// Shows or updates the lasting dot of command `id`.
+    fn command_dot(&mut self, _id: u64, _state: DotState, _line: &str) {}
+    /// Shows or updates the lasting dot of session `id`.
+    fn session_dot(&mut self, _id: &str, _state: DotState, _line: &str) {}
+    /// Shows or updates the lasting dot of the Mac operator `id`.
+    fn operator_dot(&mut self, _id: u64, _state: DotState, _line: &str) {}
     /// Counts the tokens the director has written, beside the progress the pill shows.
     fn tokens(&mut self, _tokens: String) {}
     /// Adds to the rows of what the director does, below that progress.
@@ -234,12 +279,14 @@ pub trait Stage {
 /// A command that is not finished.
 #[derive(Clone, Debug)]
 struct Work {
-    /// The recording it was spoken in.
+    /// The recording it was spoken in, or the number given to a typed one.
     id: u64,
     /// What it is doing, for the pill.
     text: String,
     /// It has been transcribed and handed to the director.
     heard: bool,
+    /// Typed after a spoken one that is still being transcribed: sent once that has gone.
+    typed: Option<String>,
 }
 
 /// What an older plain transcript has to tell the user while a command is still under way.
@@ -253,6 +300,8 @@ pub struct Session<S> {
     stage: S,
     /// Number of the latest recording.
     id: u64,
+    /// The last number given to a recording or a typed message.
+    issued: u64,
     recording: bool,
     /// The current recording is a command.
     command: bool,
@@ -281,6 +330,10 @@ pub struct Session<S> {
     reply: Option<ReplyView>,
     /// The recording is a spoken answer, not dictation or a command.
     answering: bool,
+    /// The recording of the spoken answer being transcribed.
+    answer: u64,
+    /// The user is writing to the director: questions wait until that is sent or put away.
+    drafting: bool,
     /// A status that arrived while a question was up, to show once it is answered.
     deferred: Option<Status>,
 }
@@ -300,6 +353,16 @@ fn notice_text(notice: PlainNotice) -> (String, bool) {
     }
 }
 
+/// Says that `ask` waits until the user is done writing.
+fn waiting_line(ask: &Ask) -> String {
+    let who = if ask.source.is_empty() {
+        "Claude"
+    } else {
+        &ask.source
+    };
+    format!("{who} has a question, once you are done writing")
+}
+
 fn problem_text(problem: &Problem) -> (String, bool) {
     (problem.message(), *problem != Problem::NoSpeech)
 }
@@ -309,6 +372,7 @@ impl<S: Stage> Session<S> {
         Session {
             stage,
             id: 0,
+            issued: 0,
             recording: false,
             command: false,
             length: 0,
@@ -323,6 +387,8 @@ impl<S: Stage> Session<S> {
             question: None,
             reply: None,
             answering: false,
+            answer: 0,
+            drafting: false,
             deferred: None,
         }
     }
@@ -375,6 +441,16 @@ impl<S: Stage> Session<S> {
                 self.cancel_recording();
             }
             Event::Key(Command::Answer(key), _) => self.answer_key(key),
+            Event::Key(Command::Compose, _) => {
+                let ask = self.question.as_ref().map(|view| view.ask.id);
+                self.stage.command_started();
+                self.stage.compose(ask, None);
+            }
+            Event::Key(Command::Monitor, _) => {
+                if let Err(problem) = self.stage.monitor() {
+                    self.stage.report(problem.message());
+                }
+            }
             Event::Key(..) => {}
             // A minute has passed and the key is still held: transcribe it now, keep recording,
             // and stay listening. An answer is short: its sound stays buffered for the release.
@@ -400,11 +476,9 @@ impl<S: Stage> Session<S> {
                     work.text = "Thinking…".into();
                 }
                 self.end_writing();
-                if place.is_some_and(|place| place > 0) && !stops(&text) {
-                    self.stage.queued(&text);
-                }
                 self.refresh_work();
                 self.stage.classify(id, text, released);
+                self.send_typed();
             }
             Event::Progress { id, text } => {
                 if let Some(work) = self.commands.front_mut().filter(|work| work.id == id) {
@@ -418,43 +492,115 @@ impl<S: Stage> Session<S> {
             Event::Activity { .. } => {}
             Event::CommandDone { id, outcome } => self.command_done(id, outcome),
             Event::Wake(outcome) => self.wake_done(outcome),
+            Event::CommandDot { id, state, line } => self.stage.command_dot(id, state, &line),
+            Event::CommandAnswer { id, answer } => self.command_answer(id, answer),
+            Event::SessionDot { id, state, line } => self.stage.session_dot(&id, state, &line),
+            Event::OperatorDot { id, state, line } => self.stage.operator_dot(id, state, &line),
             Event::Ask(ask) => {
                 // A question from a command that is already over is cancelled instead of showing; a
                 // child session's question (no owner) always queues.
                 if let Some(owner) = ask.owner
-                    && !self.under_way(owner)
+                    && !self.commands.iter().any(|work| work.id == owner)
                 {
                     self.stage.answer(ask.id, Answer::Cancelled);
                 } else {
+                    if self.drafting && self.question.is_none() {
+                        self.stage.report(waiting_line(&ask));
+                    }
                     self.asks.push_back(ask);
                     self.pump_ask();
                 }
+            }
+            Event::AskGone(id) => self.ask_gone(id),
+            Event::Drafting(drafting) => {
+                self.drafting = drafting;
+                self.pump_ask();
             }
             Event::Report(text) => self.stage.report(text),
             Event::ReplyExpired => self.close_reply(),
             Event::Collapse => self.collapse(),
             Event::Expand => self.expand(),
+            Event::Typed { ask, text } => self.typed(ask, text),
             Event::AnswerText { id, result } => {
-                if id == self.id
+                // Not the latest recording: the user may dictate while an answer is written.
+                if id == self.answer
                     && self
                         .question
                         .as_ref()
                         .is_some_and(|view| view.phase == AskPhase::Writing)
                 {
                     match result {
-                        Ok(text) => self.resolve_ask(Answer::Text { text }),
-                        Err(_) => self.set_phase(AskPhase::Idle),
+                        Ok(text) => self.answer_in_words(text),
+                        Err(problem) => {
+                            self.stage.report(problem_text(&problem).0);
+                            self.set_phase(AskPhase::Idle);
+                        }
                     }
                 }
             }
         }
     }
 
+    /// Text from the box: the answer to the question it was typed for, or the next message to the
+    /// director, which waits for the one under way as a spoken command does.
+    fn typed(&mut self, ask: Option<u64>, text: String) {
+        if let Some(ask) = ask {
+            if self
+                .question
+                .as_ref()
+                .is_some_and(|view| view.ask.id == ask)
+            {
+                if self.answering {
+                    self.cancel_answer();
+                }
+                self.answer_in_words(text);
+            } else {
+                // Nobody waits for it any more. The text is the user's to send elsewhere.
+                self.stage
+                    .report("That question is over, so nothing was sent".into());
+                self.stage.compose(None, Some(text));
+            }
+            return;
+        }
+        self.issued += 1;
+        self.reply = None;
+        if let Some(outcome) = self.landed.take() {
+            self.land_beside(outcome);
+        }
+        let first = self.commands.is_empty();
+        self.commands.push_back(Work {
+            id: self.issued,
+            text: "Thinking…".into(),
+            heard: true,
+            typed: Some(text),
+        });
+        if first {
+            self.stage.next_command();
+        }
+        self.refresh();
+        self.send_typed();
+    }
+
+    /// Hands typed messages to the director, up to the first spoken one still being transcribed,
+    /// so everything reaches it in the order it was said.
+    fn send_typed(&mut self) {
+        let ready: Vec<_> = self
+            .commands
+            .iter_mut()
+            .take_while(|work| work.heard)
+            .filter_map(|work| work.typed.take().map(|text| (work.id, text)))
+            .collect();
+        for (id, text) in ready {
+            self.stage.classify(id, text, Instant::now());
+        }
+    }
+
     fn start(&mut self, command: bool) {
-        let id = self.id + 1;
+        let id = self.issued + 1;
         match self.stage.open(id) {
             Ok(()) => {
                 self.id = id;
+                self.issued = id;
                 self.recording = true;
                 self.command = command;
                 self.answering = false;
@@ -598,10 +744,11 @@ impl<S: Stage> Session<S> {
 
     /// Starts recording a spoken answer to the question on screen.
     fn start_answer(&mut self) {
-        let id = self.id + 1;
+        let id = self.issued + 1;
         match self.stage.open_answer(id) {
             Ok(()) => {
                 self.id = id;
+                self.issued = id;
                 self.recording = true;
                 self.answering = true;
                 self.command = false;
@@ -611,9 +758,9 @@ impl<S: Stage> Session<S> {
                 self.set_phase(AskPhase::Listening);
             }
             Err(problem) => {
-                // Nothing can be heard: dismiss the question so its asker is not left waiting.
-                self.resolve_ask(Answer::Cancelled);
-                self.report(&problem);
+                // Nothing can be heard, but the question can still be answered with the keys.
+                self.stage.report(problem_text(&problem).0);
+                self.set_phase(AskPhase::Idle);
             }
         }
     }
@@ -676,6 +823,35 @@ impl<S: Stage> Session<S> {
         }
     }
 
+    /// Answers the question on screen with what the user said or typed. When that is none of the
+    /// options and it has to be one, the question stays.
+    fn answer_in_words(&mut self, text: String) {
+        let Some(view) = self.question.as_ref() else {
+            return;
+        };
+        match view.ask.answer_in_words(text) {
+            Some(answer) => self.resolve_ask(answer),
+            None => {
+                self.stage.report("Pick one of the options".into());
+                self.set_phase(AskPhase::Idle);
+            }
+        }
+    }
+
+    /// Takes question `id` away: nobody waits for its answer any more.
+    fn ask_gone(&mut self, id: u64) {
+        self.asks.retain(|ask| ask.id != id);
+        if self.question.take_if(|view| view.ask.id == id).is_none() {
+            return;
+        }
+        if self.answering {
+            self.answering = false;
+            self.recording = false;
+            self.stage.close();
+        }
+        self.after_question();
+    }
+
     /// Answers the question on screen, shows the next one or restores what was showing.
     fn resolve_ask(&mut self, answer: Answer) {
         let Some(view) = self.question.take() else {
@@ -698,7 +874,7 @@ impl<S: Stage> Session<S> {
 
     /// Shows the oldest waiting question when nothing else owns the capsule.
     fn pump_ask(&mut self) {
-        if self.question.is_some() || self.recording || !self.pending.is_empty() {
+        if self.question.is_some() || self.recording || self.drafting || !self.pending.is_empty() {
             return;
         }
         let Some(ask) = self.asks.pop_front() else {
@@ -718,12 +894,8 @@ impl<S: Stage> Session<S> {
         if self.question.is_some() || self.recording {
             return;
         }
-        if !self.pending.is_empty() && !self.asks.is_empty() {
-            // Let the plain transcript land first; its Done pumps the queue.
-            return;
-        }
-        if !self.asks.is_empty() {
-            self.pump_ask();
+        self.pump_ask();
+        if self.question.is_some() {
             return;
         }
         if let Some(status) = self.deferred.take() {
@@ -773,6 +945,7 @@ impl<S: Stage> Session<S> {
             let samples = self.stage.close();
             if self.question.is_some() {
                 if samples.len() >= TAP && has_speech(&samples) {
+                    self.answer = self.id;
                     self.set_phase(AskPhase::Writing);
                     self.stage.transcribe(self.id, samples, at, Task::Answer);
                 } else {
@@ -820,6 +993,7 @@ impl<S: Stage> Session<S> {
                     id: self.id,
                     text: "Transcribing…".into(),
                     heard: false,
+                    typed: None,
                 });
                 if !busy {
                     self.stage.next_command();
@@ -916,6 +1090,7 @@ impl<S: Stage> Session<S> {
             return;
         };
         self.commands.remove(place);
+        self.send_typed();
         self.cancel_owned(id);
         self.end_writing();
         if place > 0 {
@@ -937,7 +1112,7 @@ impl<S: Stage> Session<S> {
         self.finish_command(outcome, notice);
     }
 
-    /// What the director said after Earshot woke it with a notice about a session it started. A
+    /// What the director said after Huss woke it with a notice about a session it started. A
     /// reply opens the card (held for the user's voice while they speak); a short line or a
     /// failure is a report beside the pill; acting alone says nothing more.
     fn wake_done(&mut self, outcome: Result<Finished, Problem>) {
@@ -948,25 +1123,37 @@ impl<S: Stage> Session<S> {
                 self.stage.report(format!("No report on a session: {why}"));
             }
             Err(problem) => self.stage.report(problem.message()),
-            Ok(Finished::Reply(text)) => {
-                if self.recording || !self.pending.is_empty() {
-                    self.hold(Ok(Finished::Reply(text)));
-                } else {
-                    let mut text = text;
-                    // One that is still up has perhaps not been read.
-                    if let Some(earlier) = self.reply.take() {
-                        text = format!("{}\n\n{text}", earlier.text);
-                    }
-                    self.reply = Some(ReplyView {
-                        text,
-                        listening: false,
-                        collapsed: false,
-                    });
-                    self.refresh();
-                    self.pump_ask();
-                }
-            }
+            Ok(Finished::Reply(text)) => self.show_reply(text),
         }
+    }
+
+    /// A queued command's own answer: its dot ends with the answer, and one too long for a line
+    /// opens the reply card as any other reply does once the capsule is free.
+    fn command_answer(&mut self, id: u64, answer: String) {
+        self.stage.command_dot(id, DotState::Done, &answer);
+        if answer.contains('\n') || answer.chars().count() > crate::reports::MAX_REPORT {
+            self.show_reply(answer);
+        }
+    }
+
+    /// Shows `text` on the reply card, or keeps it until the user's voice or a transcript is done.
+    fn show_reply(&mut self, text: String) {
+        if self.recording || !self.pending.is_empty() {
+            self.hold(Ok(Finished::Reply(text)));
+            return;
+        }
+        // One that is still up has perhaps not been read.
+        let mut text = text;
+        if let Some(earlier) = self.reply.take() {
+            text = format!("{}\n\n{text}", earlier.text);
+        }
+        self.reply = Some(ReplyView {
+            text,
+            listening: false,
+            collapsed: false,
+        });
+        self.refresh();
+        self.pump_ask();
     }
 
     /// Keeps how a command ended until the user's voice is dealt with. A reply that is held already
@@ -1093,7 +1280,11 @@ mod tests {
         warmed: usize,
         /// Answers handed back, as (question id, answer).
         answers: Vec<(u64, Answer)>,
+        /// Boxes opened, as (question, draft).
+        composed: Vec<(Option<u64>, Option<String>)>,
         reports: Vec<String>,
+        /// Lasting dots set, as (key, state, line).
+        dots: Vec<(String, DotState, String)>,
         /// Microphones opened for a spoken answer.
         answer_opens: usize,
         shown: Vec<Status>,
@@ -1141,11 +1332,22 @@ mod tests {
                 }
             }
         }
+        fn compose(&mut self, ask: Option<u64>, draft: Option<String>) {
+            self.composed.push((ask, draft));
+        }
         fn answer(&mut self, ask_id: u64, answer: Answer) {
             self.answers.push((ask_id, answer));
         }
         fn report(&mut self, text: String) {
             self.reports.push(text);
+        }
+        fn command_dot(&mut self, id: u64, state: DotState, line: &str) {
+            self.dots
+                .push((format!("command:{id}"), state, line.to_owned()));
+        }
+        fn session_dot(&mut self, id: &str, state: DotState, line: &str) {
+            self.dots
+                .push((format!("session:{id}"), state, line.to_owned()));
         }
         fn show(&mut self, status: Status) {
             self.shown.push(status);
@@ -1737,6 +1939,109 @@ mod tests {
         }
     }
 
+    fn typed(ask: Option<u64>, text: &str) -> Event {
+        Event::Typed {
+            ask,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn a_typed_message_goes_straight_to_the_director() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Compose));
+        assert_eq!(s.stage.composed, [(None, None)]);
+        s.on(typed(None, "open Safari"));
+        assert_eq!(s.stage.classified, ["open Safari"]);
+        assert_eq!(s.stage.shown, [Status::Progress("Thinking…".into())]);
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Acted),
+        });
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+        // The next recording gets a number of its own.
+        s.on(key(Command::StartVoice));
+        assert_eq!(s.id, 2);
+    }
+
+    #[test]
+    fn a_typed_message_answers_a_reply_and_waits_behind_a_command() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(typed(None, "first"));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Reply("Which one?".into())),
+        });
+        assert!(s.reply.is_some());
+        s.on(typed(None, "the second"));
+        assert!(s.reply.is_none());
+        s.on(typed(None, "and then this"));
+        // The director queues it: the pill stays with the one under way.
+        assert_eq!(s.stage.classified.len(), 3);
+        s.on(Event::Progress {
+            id: 2,
+            text: "Reading".into(),
+        });
+        assert_eq!(
+            s.stage.shown.last(),
+            Some(&Status::Progress("Reading".into()))
+        );
+    }
+
+    #[test]
+    fn a_typed_message_does_not_overtake_a_spoken_one() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(typed(None, "typed"));
+        assert!(s.stage.classified.is_empty());
+        s.on(Event::CommandText {
+            id: 1,
+            text: "spoken".into(),
+            released: Instant::now(),
+        });
+        assert_eq!(s.stage.classified, ["spoken", "typed"]);
+        // One that was never understood does not hold it up either.
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(typed(None, "typed"));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Err(Problem::NoSpeech),
+        });
+        assert_eq!(s.stage.classified, ["typed"]);
+    }
+
+    #[test]
+    fn a_typed_answer_goes_to_its_own_question_only() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(Event::Ask(ask(7, "Which?", &["a", "b"], None)));
+        s.on(key(Command::Compose));
+        assert_eq!(s.stage.composed, [(Some(7), None)]);
+        s.on(typed(Some(7), "neither"));
+        assert_eq!(
+            s.stage.answers,
+            [(
+                7,
+                Answer::Text {
+                    text: "neither".into()
+                }
+            )]
+        );
+        assert!(s.stage.classified.is_empty());
+        // Too late: the text comes back, and goes nowhere.
+        s.on(typed(Some(7), "wait"));
+        assert_eq!(s.stage.answers.len(), 1);
+        assert!(s.stage.classified.is_empty());
+        assert_eq!(s.stage.composed.last(), Some(&(None, Some("wait".into()))));
+        // A message meant for the director does not answer a question that came up meanwhile.
+        s.on(Event::Ask(ask(8, "Sure?", &[], None)));
+        s.on(typed(None, "open Safari"));
+        assert_eq!(s.stage.answers.len(), 1);
+        assert_eq!(s.stage.classified, ["open Safari"]);
+    }
+
     fn on_screen(ask: Ask) -> Status {
         Status::Question(QuestionView {
             ask,
@@ -1860,6 +2165,93 @@ mod tests {
             s.stage.shown.last(),
             Some(&on_screen(ask(4, "Which?", &[], None)))
         );
+    }
+
+    #[test]
+    fn a_question_outlives_a_microphone_that_does_not_open() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let q = ask(4, "Which?", &["A", "B"], None);
+        s.on(Event::Ask(q.clone()));
+        s.stage.refuse = Some(Problem::Failed("busy".into()));
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        assert!(s.stage.answers.is_empty());
+        assert_eq!(s.stage.shown.last(), Some(&on_screen(q)));
+        s.on(key(Command::Answer(AnswerKey::Digit(1))));
+        assert_eq!(s.stage.answers.len(), 1);
+    }
+
+    #[test]
+    fn dictation_while_an_answer_is_written_does_not_lose_it() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(Event::Ask(ask(4, "Which?", &["A", "B"], None)));
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(key(Command::Start));
+        s.on(Event::AnswerText {
+            id: 1,
+            result: Ok("the first".into()),
+        });
+        assert_eq!(
+            s.stage.answers,
+            [(
+                4,
+                Answer::Choice {
+                    index: 1,
+                    label: "A".into()
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn an_answer_that_was_not_understood_leaves_the_question_and_says_so() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let mut q = ask(4, "Run it?", &["Allow once", "Deny"], None);
+        q.allow_free_text = false;
+        s.on(Event::Ask(q.clone()));
+        for result in [Err(Problem::NoSpeech), Ok("maybe".into())] {
+            s.on(key(Command::StartVoice));
+            s.on(key(Command::Finish));
+            s.on(Event::AnswerText { id: s.id, result });
+            assert!(s.stage.answers.is_empty());
+            assert_eq!(s.stage.shown.last(), Some(&on_screen(q.clone())));
+        }
+        assert_eq!(s.stage.reports.len(), 2);
+        s.on(typed(Some(4), "deny"));
+        assert!(matches!(
+            s.stage.answers.as_slice(),
+            [(4, Answer::Choice { index: 2, .. })]
+        ));
+    }
+
+    #[test]
+    fn a_question_leaves_with_whoever_asked_it() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let next = ask(6, "Next?", &["A"], None);
+        s.on(Event::Ask(ask(4, "Which?", &["A"], None)));
+        s.on(Event::Ask(ask(5, "Queued?", &["A"], None)));
+        s.on(Event::Ask(next.clone()));
+        s.on(Event::AskGone(5));
+        s.on(key(Command::StartVoice));
+        s.on(Event::AskGone(4));
+        assert!(!s.stage.open, "nobody listens to the answer");
+        assert_eq!(s.stage.shown.last(), Some(&on_screen(next)));
+        s.on(Event::AskGone(6));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+        assert!(s.stage.answers.is_empty());
+    }
+
+    #[test]
+    fn a_question_waits_for_a_message_being_written() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let q = ask(4, "Which?", &["A"], None);
+        s.on(Event::Drafting(true));
+        s.on(Event::Ask(q.clone()));
+        assert!(s.stage.shown.is_empty());
+        assert_eq!(s.stage.reports.len(), 1);
+        s.on(Event::Drafting(false));
+        assert_eq!(s.stage.shown.last(), Some(&on_screen(q)));
     }
 
     #[test]
@@ -2023,6 +2415,29 @@ mod tests {
     }
 
     #[test]
+    fn operator_progress_leaves_another_commands_status_alone() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        running(&mut s);
+        // An operator started with no command under way has no command id to show on.
+        s.on(Event::Progress {
+            id: 0,
+            text: "Pressed Settings…".into(),
+        });
+        assert_eq!(s.stage.shown.last(), Some(&progress("Thinking…")));
+        s.on(finished(1, Finished::Acted));
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(command_text(2, "open notes"));
+        // The operator still reports to the command that started it, not to this one.
+        s.on(Event::Progress {
+            id: 1,
+            text: "Pressed Settings…".into(),
+        });
+        assert_eq!(s.stage.shown.last(), Some(&progress("Thinking…")));
+        s.on(finished(2, Finished::Acted));
+    }
+
+    #[test]
     fn a_second_command_is_queued_and_shows_after_the_first() {
         let mut s = session(0.1, SAMPLE_RATE);
         running(&mut s);
@@ -2034,11 +2449,11 @@ mod tests {
         );
         s.on(command_text(2, "open notes"));
         assert_eq!(s.stage.classified, ["open safari", "open notes"]);
-        assert_eq!(s.stage.reports, ["Queued: open notes"]);
+        assert!(s.stage.dots.is_empty(), "the director shows the queued dot");
         assert_eq!(s.stage.shown.last(), Some(&progress("Thinking…")));
         // What the first one said is told beside the pill, which goes on with the second.
         s.on(finished(1, Finished::Nothing("No such app".into())));
-        assert_eq!(s.stage.reports[1], "No such app");
+        assert_eq!(s.stage.reports, ["No such app"]);
         s.on(Event::Progress {
             id: 2,
             text: "Opening Notes…".into(),
@@ -2046,6 +2461,44 @@ mod tests {
         assert_eq!(s.stage.shown.last(), Some(&progress("Opening Notes…")));
         s.on(finished(2, Finished::Acted));
         assert_eq!(s.stage.shown.last(), Some(&Status::Done));
+    }
+
+    #[test]
+    fn a_queued_commands_answer_ends_its_dot_and_a_long_one_opens_the_card() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        running(&mut s);
+        s.on(Event::CommandAnswer {
+            id: 2,
+            answer: "Opened notes.".into(),
+        });
+        assert_eq!(
+            s.stage.dots.last(),
+            Some(&("command:2".into(), DotState::Done, "Opened notes.".into()))
+        );
+        assert!(s.reply.is_none());
+        let long: String = "First part.\nSecond part.".into();
+        s.on(Event::CommandAnswer {
+            id: 3,
+            answer: long.clone(),
+        });
+        assert_eq!(
+            s.stage.dots.last(),
+            Some(&("command:3".into(), DotState::Done, long.clone()))
+        );
+        assert!(matches!(
+            s.stage.shown.last(),
+            Some(Status::Reply(view)) if view.text == long
+        ));
+        // While the user speaks, the card waits for them.
+        let mut s = session(0.1, SAMPLE_RATE);
+        running(&mut s);
+        s.on(key(Command::StartVoice));
+        s.on(Event::CommandAnswer {
+            id: 4,
+            answer: long.clone(),
+        });
+        assert_eq!(s.stage.dots.last().unwrap().0, "command:4");
+        assert!(!matches!(s.stage.shown.last(), Some(Status::Reply(_))));
     }
 
     #[test]
@@ -2125,7 +2578,7 @@ mod tests {
     #[test]
     fn a_directors_follow_up_on_a_session_opens_the_card_without_a_command() {
         let mut s = session(0.1, SAMPLE_RATE);
-        let text = "earshot-15 finished: the tests pass.\nIt changed two files.";
+        let text = "huss-15 finished: the tests pass.\nIt changed two files.";
         s.on(Event::Wake(Ok(Finished::Reply(text.into()))));
         assert_eq!(
             s.stage.shown.last(),
@@ -2142,7 +2595,7 @@ mod tests {
     fn a_short_follow_up_or_a_failed_one_is_a_report_beside_the_pill() {
         let mut s = session(0.1, SAMPLE_RATE);
         s.on(Event::Wake(Ok(Finished::Nothing(
-            "earshot-15 finished: fixed".into(),
+            "huss-15 finished: fixed".into(),
         ))));
         s.on(Event::Wake(Err(Problem::Command(
             "this Mac is offline".into(),
@@ -2151,7 +2604,7 @@ mod tests {
         assert_eq!(
             s.stage.reports,
             [
-                "earshot-15 finished: fixed",
+                "huss-15 finished: fixed",
                 "No report on a session: this Mac is offline"
             ]
         );
@@ -2164,10 +2617,10 @@ mod tests {
         s.on(Event::Report("Opened Safari".into()));
         s.on(Event::Ask(ask(1, "Which?", &["a", "b"], None)));
         let shown = s.stage.shown.len();
-        s.on(Event::Report("Started Claude in earshot".into()));
+        s.on(Event::Report("Started Claude in huss".into()));
         assert_eq!(
             s.stage.reports,
-            ["Opened Safari", "Started Claude in earshot"]
+            ["Opened Safari", "Started Claude in huss"]
         );
         assert_eq!(s.stage.shown.len(), shown);
         assert!(s.stage.answers.is_empty());
@@ -2224,7 +2677,7 @@ mod tests {
         let mut s = session(0.1, SAMPLE_RATE);
         s.on(key(Command::StartVoice));
         s.on(key(Command::Finish));
-        s.on(command_text(1, "start claude in earshot"));
+        s.on(command_text(1, "start claude in huss"));
         let q = ask(14, "Which file?", &["A", "B"], None);
         s.on(Event::Ask(q.clone()));
         assert_eq!(s.stage.shown.last(), Some(&on_screen(q.clone())));

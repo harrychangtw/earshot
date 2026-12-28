@@ -1,6 +1,11 @@
 //! What the keys mean: hold right Option to talk, hold right Shift for a command (right Option +
-//! right Shift also works in either order), Esc to cancel, another key or a click to interrupt.
-//! Pure state, no macOS calls.
+//! right Shift also works in either order), tap right Shift twice to type to the director, tap right
+//! Option twice to start or finish the live monitor, Esc to cancel, another key or a click to interrupt. Pure state, no macOS calls.
+
+use std::time::{Duration, Instant};
+
+/// The longest a press of right Shift or right Option is a tap, and the longest wait for the second one.
+const TAP: Duration = Duration::from_millis(300);
 
 /// Virtual key code of the right Option key.
 pub const RIGHT_OPTION: u16 = 61;
@@ -69,6 +74,10 @@ pub enum Command {
     Cancel,
     /// A key for the question capsule.
     Answer(AnswerKey),
+    /// Right Shift was tapped twice: open the box to type to the director, or close it.
+    Compose,
+    /// Right Option was tapped twice: start the live monitor, or finish it.
+    Monitor,
 }
 
 /// The answer to one key event.
@@ -103,6 +112,13 @@ pub struct Hotkey {
     modifier: bool,
     /// Esc's press was hidden, so its release must be too.
     esc_hidden: bool,
+    /// When right Shift went down with nothing else touched since.
+    pressed: Option<Instant>,
+    /// When right Shift was last tapped: pressed and let go at once, with nothing else touched.
+    tapped: Option<Instant>,
+    /// The same two for right Option.
+    talk_pressed: Option<Instant>,
+    talk_tapped: Option<Instant>,
 }
 
 impl Hotkey {
@@ -141,6 +157,77 @@ impl Hotkey {
             self.modifier = false;
         }
         command
+    }
+
+    /// Takes in a key event that came `at` a moment. A second quick tap of right Shift opens the
+    /// box to type to the director. While that box has the keyboard (`composing`), right Shift is
+    /// only a Shift key there, apart from the double tap that closes the box again.
+    pub fn feed_at(&mut self, input: Input, at: Instant, composing: bool) -> Verdict {
+        match input {
+            Input::TalkDown { chord: Chord::None } if !self.ro => {
+                self.pressed = None;
+                self.tapped = None;
+                let soon = |tap: Instant| at.saturating_duration_since(tap) <= TAP;
+                let double = self.talk_tapped.take().is_some_and(soon) && !self.shift;
+                self.talk_pressed = (!double).then_some(at);
+                if double {
+                    self.ro = true;
+                    self.ro_hidden = true;
+                    self.modifier = false;
+                    return Verdict {
+                        command: Some(Command::Monitor),
+                        swallow: true,
+                    };
+                }
+            }
+            Input::TalkUp => {
+                self.talk_tapped = self
+                    .talk_pressed
+                    .take()
+                    .filter(|down| at.saturating_duration_since(*down) <= TAP)
+                    .map(|_| at);
+            }
+            Input::Shift { down: true } if !self.shift => {
+                self.talk_pressed = None;
+                self.talk_tapped = None;
+                let soon = |tap: Instant| at.saturating_duration_since(tap) <= TAP;
+                let double = self.tapped.take().is_some_and(soon) && !self.ro;
+                self.pressed = (!double).then_some(at);
+                if double || composing {
+                    self.shift = true;
+                    self.shift_hidden = false;
+                    return Verdict {
+                        command: double.then_some(Command::Compose),
+                        swallow: false,
+                    };
+                }
+            }
+            Input::Shift { down: true } => {}
+            Input::Shift { down: false } => {
+                self.tapped = self
+                    .pressed
+                    .take()
+                    .filter(|down| at.saturating_duration_since(*down) <= TAP)
+                    .map(|_| at);
+            }
+            // The release of a key from before says nothing about the taps.
+            Input::Up { .. } => {}
+            Input::Down { .. } | Input::TalkDown { .. } => {
+                self.pressed = None;
+                self.tapped = None;
+                self.talk_pressed = None;
+                self.talk_tapped = None;
+            }
+        }
+        match input {
+            // Shift is being typed with, so this is no command.
+            Input::TalkDown {
+                chord: Chord::Shift,
+            } if composing && self.recording.is_none() => self.feed(Input::TalkDown {
+                chord: Chord::Other,
+            }),
+            input => self.feed(input),
+        }
     }
 
     pub fn feed(&mut self, input: Input) -> Verdict {
@@ -707,6 +794,94 @@ mod tests {
         assert_eq!(hotkey.feed(shift(true)).command, Some(Command::StartVoice));
     }
 
+    /// Feeds `inputs`, each at its millisecond, and returns the commands.
+    fn timed(composing: bool, inputs: &[(u64, Input)]) -> Vec<Option<Command>> {
+        let start = Instant::now();
+        let mut hotkey = Hotkey::default();
+        inputs
+            .iter()
+            .map(|&(ms, i)| hotkey.feed_at(i, start + Duration::from_millis(ms), composing))
+            .map(|v| v.command)
+            .collect()
+    }
+
+    #[test]
+    fn two_quick_taps_of_right_shift_open_the_box() {
+        let taps = [
+            (0, shift(true)),
+            (80, shift(false)),
+            (200, shift(true)),
+            (280, shift(false)),
+        ];
+        let (start, finish) = (Some(Command::StartVoice), Some(Command::Finish));
+        assert_eq!(
+            timed(false, &taps),
+            [start, finish, Some(Command::Compose), None]
+        );
+        // In the box a single tap does nothing, and two close it.
+        assert_eq!(
+            timed(true, &taps),
+            [None, None, Some(Command::Compose), None]
+        );
+    }
+
+    #[test]
+    fn slow_taps_holds_and_capitals_do_not_open_the_box() {
+        let (start, finish) = (Some(Command::StartVoice), Some(Command::Finish));
+        // Too long between the taps.
+        let slow = [
+            (0, shift(true)),
+            (80, shift(false)),
+            (500, shift(true)),
+            (580, shift(false)),
+        ];
+        assert_eq!(timed(false, &slow), [start, finish, start, finish]);
+        // The first press was a spoken command.
+        let hold = [
+            (0, shift(true)),
+            (900, shift(false)),
+            (1000, shift(true)),
+            (1080, shift(false)),
+        ];
+        assert_eq!(timed(false, &hold), [start, finish, start, finish]);
+        // Two capitals in a row.
+        let capitals = [
+            (0, shift(true)),
+            (40, down(V)),
+            (60, Input::Up { key: V }),
+            (80, shift(false)),
+            (150, shift(true)),
+            (190, down(V)),
+        ];
+        assert!(!timed(false, &capitals).contains(&Some(Command::Compose)));
+        assert_eq!(timed(true, &capitals), [None; 6]);
+        // A key between the taps.
+        let between = [
+            (0, shift(true)),
+            (60, shift(false)),
+            (100, down(V)),
+            (120, Input::Up { key: V }),
+            (160, shift(true)),
+        ];
+        assert_eq!(timed(false, &between).last(), Some(&start));
+    }
+
+    #[test]
+    fn dictation_into_the_box_stays_dictation() {
+        assert_eq!(
+            timed(
+                true,
+                &[
+                    (0, DOWN),
+                    (100, shift(true)),
+                    (200, shift(false)),
+                    (300, Input::TalkUp)
+                ]
+            ),
+            [Some(Command::Start), None, None, Some(Command::Finish)]
+        );
+    }
+
     #[test]
     fn resync_ends_a_command_when_right_shift_is_missing() {
         let mut hotkey = Hotkey::default();
@@ -718,5 +893,50 @@ mod tests {
         hotkey.feed(shift(true));
         assert_eq!(hotkey.resync(true, true), None);
         assert_eq!(hotkey.resync(true, false), Some(Command::Finish));
+    }
+
+    /// Feeds right Option presses and releases at the given milliseconds.
+    fn option_taps(events: &[(Input, u64)]) -> Vec<(Option<Command>, bool)> {
+        let start = Instant::now();
+        let mut hotkey = Hotkey::default();
+        events
+            .iter()
+            .map(|&(input, ms)| hotkey.feed_at(input, start + Duration::from_millis(ms), false))
+            .map(|v| (v.command, v.swallow))
+            .collect()
+    }
+
+    #[test]
+    fn two_quick_taps_of_right_option_are_the_monitor() {
+        let up = Input::TalkUp;
+        assert_eq!(
+            option_taps(&[(DOWN, 0), (up, 90), (DOWN, 250), (up, 330), (DOWN, 500), (up, 2000)]),
+            [
+                (Some(Command::Start), true),
+                (Some(Command::Finish), true),
+                (Some(Command::Monitor), true),
+                (None, true),
+                // A third press is a dictation again.
+                (Some(Command::Start), true),
+                (Some(Command::Finish), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn dictations_and_other_keys_between_the_taps_are_not_the_monitor() {
+        let up = Input::TalkUp;
+        let last = |events: &[(Input, u64)]| option_taps(events).pop().and_then(|(c, _)| c);
+        // The first was held, the second came late, a key or right Shift came in between.
+        assert_eq!(last(&[(DOWN, 0), (up, 900), (DOWN, 1000)]), Some(Command::Start));
+        assert_eq!(last(&[(DOWN, 0), (up, 90), (DOWN, 800)]), Some(Command::Start));
+        assert_eq!(
+            last(&[(DOWN, 0), (up, 90), (down(V), 120), (DOWN, 200)]),
+            Some(Command::Start)
+        );
+        assert_eq!(
+            last(&[(DOWN, 0), (up, 90), (shift(true), 100), (shift(false), 150), (DOWN, 200)]),
+            Some(Command::Start)
+        );
     }
 }

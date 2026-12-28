@@ -1,11 +1,13 @@
-//! Raw bindings to the C APIs earshot needs: event taps, Accessibility, secure input, audio queues.
+//! Raw bindings to the C APIs huss needs: event taps, Accessibility, secure input, audio queues.
 #![allow(non_upper_case_globals, non_snake_case)]
 
+use objc2_foundation::NSPoint;
 use std::ffi::c_void;
 
 pub type CFTypeRef = *const c_void;
 pub type CGEventRef = *mut c_void;
 
+pub const kCGHIDEventTap: u32 = 0;
 pub const kCGSessionEventTap: u32 = 1;
 pub const kCGHeadInsertEventTap: u32 = 0;
 pub const kCGEventTapOptionDefault: u32 = 0;
@@ -59,8 +61,23 @@ unsafe extern "C" {
     pub fn CGEventSourceFlagsState(state: i32) -> u64;
     pub fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
     pub fn CGEventCreateKeyboardEvent(source: CFTypeRef, key: u16, down: bool) -> CGEventRef;
+    pub fn CGEventCreate(source: CFTypeRef) -> CGEventRef;
+    pub fn CGEventGetLocation(event: CGEventRef) -> NSPoint;
+    pub fn CGPreflightScreenCaptureAccess() -> bool;
+    pub fn CGRequestScreenCaptureAccess() -> bool;
+    pub fn CGImageDestinationCreateWithData(
+        data: *mut c_void,
+        kind: CFTypeRef,
+        count: usize,
+        options: CFTypeRef,
+    ) -> *mut c_void;
+    pub fn CGImageDestinationAddImage(to: *mut c_void, image: *mut c_void, properties: CFTypeRef);
+    pub fn CGImageDestinationFinalize(to: *mut c_void) -> bool;
     pub fn CGEventPost(tap: u32, event: CGEventRef);
 }
+
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {}
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -74,6 +91,7 @@ unsafe extern "C" {
     pub fn CFRunLoopAddSource(rl: CFTypeRef, src: CFTypeRef, mode: CFTypeRef);
     pub fn CFRunLoopRun();
     pub fn CFRelease(cf: CFTypeRef);
+    pub fn CFDataCreateMutable(alloc: CFTypeRef, capacity: isize) -> *mut c_void;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -85,6 +103,7 @@ pub type AudioQueueRef = *mut c_void;
 
 /// Core Audio's description of a sample format.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct AudioStreamBasicDescription {
     pub sample_rate: f64,
     pub format_id: u32,
@@ -97,7 +116,7 @@ pub struct AudioStreamBasicDescription {
     pub reserved: u32,
 }
 
-/// The head of Core Audio's queue buffer; earshot reads only these fields.
+/// The head of Core Audio's queue buffer; huss reads only these fields.
 #[repr(C)]
 pub struct AudioQueueBuffer {
     pub capacity: u32,
@@ -119,6 +138,8 @@ pub struct AudioObjectPropertyAddress {
 }
 
 pub const kAudioObjectSystemObject: u32 = 1;
+pub const kAudioHardwarePropertyDefaultInputDevice: u32 = u32::from_be_bytes(*b"dIn ");
+pub const kAudioDevicePropertyHogMode: u32 = u32::from_be_bytes(*b"oink");
 pub const kAudioObjectPropertyScopeGlobal: u32 = u32::from_be_bytes(*b"glob");
 pub const kAudioObjectPropertyScopeInput: u32 = u32::from_be_bytes(*b"inpt");
 pub const kAudioObjectPropertyElementMain: u32 = 0;
@@ -129,6 +150,8 @@ pub const kAudioDevicePropertyDeviceUID: u32 = u32::from_be_bytes(*b"uid ");
 pub const kAudioDevicePropertyStreamConfiguration: u32 = u32::from_be_bytes(*b"slay");
 pub const kAudioDevicePropertyDeviceIsAlive: u32 = u32::from_be_bytes(*b"livn");
 pub const kAudioDeviceTransportTypeBuiltIn: u32 = u32::from_be_bytes(*b"bltn");
+
+pub const kAudioTapPropertyFormat: u32 = u32::from_be_bytes(*b"tfmt");
 
 pub type AudioQueueInputCallback = extern "C" fn(
     info: *mut c_void,
@@ -174,6 +197,17 @@ unsafe extern "C" {
 
 #[link(name = "CoreAudio", kind = "framework")]
 unsafe extern "C" {
+    pub fn AudioHardwareCreateAggregateDevice(composition: CFTypeRef, out: *mut u32) -> i32;
+    pub fn AudioHardwareDestroyAggregateDevice(device: u32) -> i32;
+    pub fn AudioDeviceCreateIOProcID(
+        device: u32,
+        callback: *const c_void,
+        info: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
+    pub fn AudioDeviceDestroyIOProcID(device: u32, proc_id: *mut c_void) -> i32;
+    pub fn AudioDeviceStart(device: u32, proc_id: *mut c_void) -> i32;
+    pub fn AudioDeviceStop(device: u32, proc_id: *mut c_void) -> i32;
     pub fn AudioObjectGetPropertyDataSize(
         object: u32,
         address: *const AudioObjectPropertyAddress,

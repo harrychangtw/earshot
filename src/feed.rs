@@ -50,7 +50,7 @@ pub enum Kind {
     Edit,
     Shell,
     Web,
-    /// One of Earshot's own actions on the Mac, or cue driving the front window of an app.
+    /// One of Huss's own actions on the Mac, or cue driving the front window of an app.
     Act,
     Other,
 }
@@ -80,7 +80,7 @@ pub enum Activity {
 /// The row for call `id` of tool `tool`, or `None` for one that shows itself in another place.
 pub fn step(id: &str, tool: &str, input: &Value) -> Option<Step> {
     let name = tool.rsplit("__").next().unwrap_or(tool);
-    let own = tool.starts_with("mcp__earshot__");
+    let own = tool.starts_with("mcp__huss__");
     if own && matches!(name, "report_status" | "ask_user") {
         return None;
     }
@@ -454,13 +454,13 @@ mod tests {
                 "Bash git status --short",
             ),
             (
-                "mcp__earshot__open_url",
+                "mcp__huss__open_url",
                 json!({ "url": "https://www.github.com/a/b/?token=x#y" }),
                 Kind::Web,
                 "open_url github.com/a/b",
             ),
             (
-                "mcp__earshot__open_app",
+                "mcp__huss__open_app",
                 json!({ "app": "Safari" }),
                 Kind::Act,
                 "open_app Safari",
@@ -478,8 +478,8 @@ mod tests {
             assert_eq!(row(tool, input), Some((kind, line.into())), "{tool}");
         }
         // These have a place of their own.
-        assert_eq!(row("mcp__earshot__report_status", json!({})), None);
-        assert_eq!(row("mcp__earshot__ask_user", json!({})), None);
+        assert_eq!(row("mcp__huss__report_status", json!({})), None);
+        assert_eq!(row("mcp__huss__ask_user", json!({})), None);
     }
 
     #[test]
@@ -538,7 +538,7 @@ mod tests {
     fn a_row_keeps_room_for_its_time_on_the_right() {
         let advance = 6.6;
         let target = target_chars(advance);
-        assert_eq!(target, 32);
+        assert_eq!(target, 39);
         let columns = NAME_CHARS + NAME_GAP + target + TIME_GAP + TIME_CHARS;
         assert!(columns as f64 * advance <= WIDTH - 2.0 * PADDING);
     }

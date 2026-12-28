@@ -144,27 +144,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "earshot"
-version = "0.1.0"
-dependencies = [
- "block2",
- "dispatch2",
- "hound",
- "libc",
- "llama-cpp-2",
- "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-foundation",
- "objc2-quartz-core",
- "objc2-service-management",
- "serde",
- "serde_json",
- "sha2",
- "toml",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -249,6 +228,27 @@ name = "hound"
 version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
+
+[[package]]
+name = "huss"
+version = "1.0.0"
+dependencies = [
+ "block2",
+ "dispatch2",
+ "hound",
+ "libc",
+ "llama-cpp-2",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-quartz-core",
+ "objc2-service-management",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
 
 [[package]]
 name = "indexmap"

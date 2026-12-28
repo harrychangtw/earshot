@@ -23,6 +23,11 @@ pub enum Job {
         target: Option<i32>,
         task: Task,
     },
+    /// Transcribe something the monitor heard and hand the text back; `None` when it held no words.
+    Hear {
+        samples: Vec<f32>,
+        done: Box<dyn FnOnce(Result<Option<String>, String>) + Send>,
+    },
 }
 
 struct Writer {
@@ -44,7 +49,7 @@ pub fn spawn(config: Config, events: Sender<Event>) -> Sender<Job> {
         events,
     };
     std::thread::Builder::new()
-        .name("earshot-writer".into())
+        .name("huss-writer".into())
         .spawn(move || writer.run(rx))
         .expect("a thread");
     tx
@@ -61,7 +66,7 @@ impl Writer {
             match job {
                 Ok(Job::Warm) => {
                     if let Err(e) = self.warm() {
-                        eprintln!("earshot: {e}");
+                        eprintln!("huss: {e}");
                     }
                 }
                 Ok(Job::Write {
@@ -71,6 +76,12 @@ impl Writer {
                     target,
                     task,
                 }) => self.write(id, samples, released, target, task),
+                Ok(Job::Hear { samples, done }) => {
+                    let heard = self.warm().and_then(|m| m.transcribe(&samples));
+                    done(heard.map(|raw| {
+                        text::finish(&raw, &self.replacements, self.prompt.as_deref())
+                    }));
+                }
                 Err(RecvTimeoutError::Timeout) => self.model = None,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -81,7 +92,7 @@ impl Writer {
         if self.model.is_none() {
             let t = Instant::now();
             self.model = Some(Model::load(self.prompt.clone())?);
-            eprintln!("earshot: model ready in {} ms", t.elapsed().as_millis());
+            eprintln!("huss: model ready in {} ms", t.elapsed().as_millis());
         }
         self.model.as_mut().ok_or_else(|| "no model".into())
     }
@@ -96,7 +107,8 @@ impl Writer {
     ) {
         let transcript = self.warm().and_then(|m| m.transcribe(&samples));
         let text = match transcript {
-            Ok(raw) => text::finish(&raw, &self.replacements).ok_or(Problem::NoSpeech),
+            Ok(raw) => text::finish(&raw, &self.replacements, self.prompt.as_deref())
+                .ok_or(Problem::NoSpeech),
             Err(e) => Err(Problem::Failed(e)),
         };
         if task == Task::Answer {
@@ -115,7 +127,7 @@ impl Writer {
                 Ok(text) => {
                     // Times only: what was said is never logged.
                     eprintln!(
-                        "earshot: command transcribed {} ms after release",
+                        "huss: command transcribed {} ms after release",
                         released.elapsed().as_millis()
                     );
                     let _ = events.send(Event::CommandText { id, text, released });
@@ -149,7 +161,7 @@ impl Writer {
             };
             // Times only: what was said is never logged.
             eprintln!(
-                "earshot: {seconds:.1} s of sound, {outcome} {} ms after release",
+                "huss: {seconds:.1} s of sound, {outcome} {} ms after release",
                 released.elapsed().as_millis()
             );
             let _ = events.send(Event::Done(done));

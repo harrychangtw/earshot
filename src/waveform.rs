@@ -3,7 +3,6 @@
 //! The bars shrink and fade toward the capsule's ends, so the row reads as curving away. In
 //! command mode each bar fades from white at its centre to a light blue at its tips.
 
-use crate::audio::rms_to_height;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::NSColor;
@@ -278,10 +277,10 @@ impl Waveform {
         CATransaction::commit();
     }
 
-    /// Moves everything one bar to the left and adds the level `rms`.
-    pub fn push(&mut self, rms: f32) {
+    /// Moves everything one bar to the left and adds a bar of `height`, from 0 to 1.
+    pub fn push(&mut self, height: f64) {
         self.heights.pop_front();
-        self.heights.push_back(rms_to_height(rms));
+        self.heights.push_back(height.clamp(0.0, 1.0));
         self.draw(EASE);
     }
 

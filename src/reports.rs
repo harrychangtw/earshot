@@ -1,12 +1,15 @@
 //! Status reports from the voice-command director: one small circle for each, in a row just below
 //! the pill. The ring in a circle runs out over [`SHOWN`] and the circle leaves with it. While the
 //! pointer is on a circle its ring stands still and it opens to show the report; a click
-//! dismisses it, and on the circle of a queued command it sends that command now. The circles
-//! never take focus. Main thread only.
+//! dismisses it, on the waiting dot of a queued command it sends that command now, and on a
+//! working dot it brings that item's tmux window to the front. A lasting dot, kept under a key,
+//! stays while it waits or works with quiet activity in place of the ring, and leaves on its own
+//! only once done or failed. The circles never take focus. Main thread only.
 
 use crate::ask::clip;
 use crate::motion;
-use crate::overlay::{BOTTOM, FRAME, glass_panel, snap};
+use crate::overlay::{FRAME, glass_panel, snap};
+use crate::place::{self, BOTTOM};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
@@ -28,8 +31,8 @@ use std::time::{Duration, Instant};
 /// How long a report stays up, not counting the time the pointer is on it.
 const SHOWN: Duration = Duration::from_secs(15);
 /// The longest report, in characters.
-const MAX_REPORT: usize = 90;
-/// The most circles at once; one more sends the oldest away.
+pub(crate) const MAX_REPORT: usize = 90;
+/// The most circles at once; one more sends the oldest finished one away.
 const MAX_CIRCLES: usize = 6;
 
 /// A circle's diameter, and the height of an open one.
@@ -40,10 +43,48 @@ const LIFT: f64 = (BOTTOM - SIZE) / 2.0;
 const RING_RADIUS: f64 = 8.0;
 const RING_WIDTH: f64 = 2.0;
 const DOT: f64 = 5.0;
+/// The green a completed dot is drawn in, fixed so it reads the same in light and dark on the
+/// dark glass.
+const GREEN: (f64, f64, f64) = (0.22, 0.84, 0.36);
 const TEXT_SIZE: f64 = 12.0;
 /// Room after the text of an open circle, and the widest text it shows whole.
 const TEXT_END: f64 = 12.0;
 const TEXT_MAX: f64 = 460.0;
+
+/// What a lasting dot is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DotState {
+    /// Waiting for its turn: a queued command not taken up yet.
+    Waiting,
+    /// At work.
+    Working,
+    /// Finished well: leaves after [`SHOWN`].
+    Done,
+    /// Failed: leaves after [`SHOWN`].
+    Failed,
+    /// Needs the user: stays until clicked or changed.
+    NeedsYou,
+}
+
+impl DotState {
+    /// On screen for as long as it takes: never pushed out by the six-circle limit.
+    fn live(self) -> bool {
+        matches!(
+            self,
+            DotState::Waiting | DotState::Working | DotState::NeedsYou
+        )
+    }
+
+    /// Runs out the ring and leaves by itself.
+    pub fn counts_down(self) -> bool {
+        matches!(self, DotState::Done | DotState::Failed)
+    }
+
+    /// Shows quiet activity in place of the ring.
+    fn active(self) -> bool {
+        matches!(self, DotState::Waiting | DotState::Working)
+    }
+}
 
 /// What the circles call back on the main thread, where their owner can reach them.
 #[derive(Clone, Copy)]
@@ -55,7 +96,9 @@ pub struct Hooks {
     pub pointer: fn(bool),
     /// Time for the next motion frame: call `motion_tick`.
     pub motion: fn(),
-    /// A queued-message circle was clicked: ask the director to send it now.
+    /// A working dot with key `.0` was clicked: bring its tmux window to the front.
+    pub show: fn(&str),
+    /// A waiting queued-command dot was clicked: ask the director to send it now.
     pub send_now: fn(),
 }
 
@@ -97,6 +140,17 @@ define_class!(
     }
 );
 
+/// How a circle answers a click.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A plain report: leaves.
+    Report,
+    /// A queued command's dot: a waiting one sends the command now.
+    Command,
+    /// A session's dot: leaves.
+    Session,
+}
+
 /// Where a circle is and how it looks at one moment.
 #[derive(Clone, Copy)]
 struct Pose {
@@ -109,10 +163,16 @@ struct Pose {
 
 struct Circle {
     id: u64,
-    /// Shows a command spoken while another was under way, which a click sends now.
-    queued: bool,
+    /// Its lasting key, when it is a dot kept under one.
+    key: Option<String>,
+    kind: Kind,
+    state: DotState,
     panel: Retained<NSPanel>,
+    track: Retained<CAShapeLayer>,
     ring: Retained<CAShapeLayer>,
+    /// Quiet activity in place of the ring while waiting or working.
+    activity: Retained<CAShapeLayer>,
+    dot: Retained<CALayer>,
     label: Retained<NSTextField>,
     /// Its width when open.
     open: f64,
@@ -156,37 +216,69 @@ impl Reports {
 
     /// Adds a circle for the report `text` at the end of the row.
     pub fn add(&mut self, text: &str) {
-        self.add_circle(text, false);
+        self.place(None, DotState::Done, text);
     }
 
-    /// Adds a circle for a queued command, which sends it now when clicked.
-    pub fn add_queued(&mut self, text: &str) {
-        self.add_circle(text, true);
+    /// Adds a circle for something that ended as `state`, and had none while it lasted.
+    pub fn finish(&mut self, state: DotState, text: &str) {
+        self.place(None, state, text);
     }
 
-    fn add_circle(&mut self, text: &str, queued: bool) {
+    /// Shows or updates the lasting dot under `key`, with `state` and its one-line text. The key
+    /// is `command:<id>` for a queued command, `session:<id>` for a session and `operator:<id>`
+    /// for the Mac operator. A dot already finished has nothing to end, so a terminal state
+    /// updates an existing circle only and never adds a stray "finished" one.
+    pub fn dot(&mut self, key: &str, state: DotState, text: &str) {
+        let text = line(text).unwrap_or_else(|_| key.to_owned());
+        if let Some(i) = self
+            .circles
+            .iter()
+            .position(|c| !c.leaving && c.key.as_deref() == Some(key))
+        {
+            let hovered = self.hovered == Some(self.circles[i].id);
+            let was_open = self.circles[i].open;
+            self.circles[i].set_dot(state, &text, self.hooks, hovered);
+            if hovered && (self.circles[i].open - was_open).abs() > 0.5 {
+                self.arrange();
+            }
+            return;
+        }
+        if state.counts_down() {
+            return;
+        }
+        self.place(Some(key), state, &text);
+    }
+
+    fn place(&mut self, key: Option<&str>, state: DotState, text: &str) {
         if self.circles.is_empty() {
             let Some(screen) = NSScreen::mainScreen(self.mtm) else {
                 return;
             };
             self.area = screen.visibleFrame();
         }
-        let staying = self.circles.iter().filter(|c| !c.leaving).count();
-        if staying >= MAX_CIRCLES {
-            let hovered = self.hovered;
-            if let Some(oldest) = self
-                .circles
-                .iter_mut()
-                .find(|c| !c.leaving && Some(c.id) != hovered)
-            {
-                oldest.leave();
-            }
-        }
+        self.make_room();
         self.next += 1;
-        let mut circle = Circle::new(self.next, text, queued, self.hooks, self.mtm);
+        let mut circle = Circle::new(self.next, key, state, text, self.hooks, self.mtm);
         circle.start_countdown(self.hooks);
         self.circles.push(circle);
         self.arrange();
+    }
+
+    /// Sends a finished circle away to make room for a new one. A live dot is never pushed out:
+    /// the row may pass the limit until one of them ends.
+    fn make_room(&mut self) {
+        let staying = self.circles.iter().filter(|c| !c.leaving).count();
+        if staying < MAX_CIRCLES {
+            return;
+        }
+        let hovered = self.hovered;
+        if let Some(oldest) = self
+            .circles
+            .iter_mut()
+            .find(|c| !c.leaving && !c.state.live() && Some(c.id) != hovered)
+        {
+            oldest.leave();
+        }
     }
 
     /// Ends circle `id` if countdown `run` is still the one it is on.
@@ -201,7 +293,9 @@ impl Reports {
     }
 
     /// Follows the pointer: opens the circle it is on and holds its countdown, and lets the one
-    /// it left go on. A click dismisses the circle.
+    /// it left go on. A click dismisses the circle, except on a working dot, where it asks for
+    /// that item's tmux window to be brought up, and on the waiting dot of a queued command,
+    /// where it asks for that command to be sent now.
     pub fn pointer(&mut self, clicked: bool) {
         let at = NSEvent::mouseLocation();
         let mut on = self
@@ -209,12 +303,26 @@ impl Reports {
             .iter()
             .find(|c| !c.leaving && c.holds(at))
             .map(|c| c.id);
+        let mut send = false;
+        let mut show = None;
         if clicked && let Some(circle) = self.circles.iter_mut().find(|c| Some(c.id) == on) {
-            if circle.queued {
-                (self.hooks.send_now)();
+            if let Some(key) = clicked_key(circle.state, circle.key.as_deref()) {
+                show = Some(key.to_owned());
+            } else if matches!(
+                (circle.kind, circle.state),
+                (Kind::Command, DotState::Waiting | DotState::Working)
+            ) {
+                send = true;
+            } else {
+                circle.leave();
+                on = None;
             }
-            circle.leave();
-            on = None;
+        }
+        if let Some(key) = show {
+            (self.hooks.show)(&key);
+        }
+        if send {
+            (self.hooks.send_now)();
         }
         if on == self.hovered && !clicked {
             return;
@@ -233,8 +341,9 @@ impl Reports {
     /// One frame of the row's motion, redrawn from the clock.
     pub fn motion_tick(&mut self) {
         let t = self.moved.elapsed().as_secs_f64();
+        let base = self.base();
         for circle in &mut self.circles {
-            circle.draw(t, self.area.origin.y + LIFT);
+            circle.draw(t, base);
         }
         if t < motion::MORPH {
             return;
@@ -250,6 +359,20 @@ impl Reports {
         });
         // The row may have moved under a pointer that stood still.
         self.pointer(false);
+    }
+
+    /// Where the row's middle and lower edge are from the middle of the screen, below the capsule.
+    fn base(&self) -> NSPoint {
+        let shift = place::shift(self.area);
+        NSPoint::new(shift.x, self.area.origin.y + LIFT + shift.y)
+    }
+
+    /// The capsule has been moved: the row goes with it.
+    pub fn follow(&mut self) {
+        let (t, base) = (self.moved.elapsed().as_secs_f64(), self.base());
+        for circle in &mut self.circles {
+            circle.draw(t, base);
+        }
     }
 
     /// Sends every circle to its place in the row, from where it is now.
@@ -293,8 +416,9 @@ impl Reports {
             circle.from = circle.now;
         }
         self.moved = Instant::now();
+        let base = self.base();
         for circle in &mut self.circles {
-            circle.draw(0.0, self.area.origin.y + LIFT);
+            circle.draw(0.0, base);
             circle.panel.orderFrontRegardless();
         }
         self.start_timer();
@@ -316,16 +440,26 @@ impl Reports {
 }
 
 impl Circle {
-    fn new(id: u64, text: &str, queued: bool, hooks: Hooks, mtm: MainThreadMarker) -> Circle {
+    fn new(
+        id: u64,
+        key: Option<&str>,
+        state: DotState,
+        text: &str,
+        hooks: Hooks,
+        mtm: MainThreadMarker,
+    ) -> Circle {
         let frame = NSRect::new(NSPoint::ZERO, NSSize::new(SIZE, SIZE));
         let (panel, _, tint) = glass_panel(frame, mtm);
         panel.setIgnoresMouseEvents(false);
         panel.setAlphaValue(0.0);
 
         let layer = tint.layer().expect("the tint view draws in a layer");
-        layer.addSublayer(&arc(0.2));
+        let track = arc(0.2);
         let ring = arc(1.0);
+        let activity = arc(1.0);
+        layer.addSublayer(&track);
         layer.addSublayer(&ring);
+        layer.addSublayer(&activity);
         let dot = CALayer::new();
         dot.setBackgroundColor(Some(&NSColor::whiteColor().CGColor()));
         dot.setCornerRadius(DOT / 2.0);
@@ -378,11 +512,21 @@ impl Circle {
             text: 0.0,
             alpha: 0.0,
         };
-        Circle {
+        let kind = match key {
+            Some(key) if key.starts_with("command:") => Kind::Command,
+            Some(_) => Kind::Session,
+            None => Kind::Report,
+        };
+        let mut circle = Circle {
             id,
-            queued,
+            key: key.map(str::to_owned),
+            kind,
+            state,
             panel,
+            track,
             ring,
+            activity,
+            dot,
             label,
             open: snap(SIZE + width + TEXT_END),
             left: SHOWN,
@@ -392,7 +536,9 @@ impl Circle {
             from: pose,
             now: pose,
             to: pose,
-        }
+        };
+        circle.show_state();
+        circle
     }
 
     /// Whether the point `at` on the screen is on the circle.
@@ -402,8 +548,99 @@ impl Circle {
             && (frame.origin.y..frame.origin.y + frame.size.height).contains(&at.y)
     }
 
+    /// Changes its state and its line, keeping the countdown if it was already running.
+    fn set_dot(&mut self, state: DotState, text: &str, hooks: Hooks, hovered: bool) {
+        if self.state.counts_down() && !state.counts_down() {
+            self.stop_countdown();
+        }
+        self.state = state;
+        self.set_line(text);
+        self.show_state();
+        if state.counts_down() && !hovered {
+            self.start_countdown(hooks);
+        }
+    }
+
+    fn set_line(&mut self, text: &str) {
+        self.label.setStringValue(&NSString::from_str(text));
+        self.label.sizeToFit();
+        let fit = self.label.frame().size;
+        let width = fit.width.min(TEXT_MAX);
+        self.label.setFrame(NSRect::new(
+            NSPoint::new(SIZE, (SIZE - fit.height) / 2.0),
+            NSSize::new(width, fit.height),
+        ));
+        self.open = snap(SIZE + width + TEXT_END);
+    }
+
+    /// Shows the ring or the quiet activity that goes with its state.
+    fn show_state(&mut self) {
+        let ring = self.state.counts_down() || self.state == DotState::NeedsYou;
+        self.track.setHidden(!ring);
+        self.ring.setHidden(!ring);
+        self.activity.setHidden(!self.state.active());
+        let dot_alpha = if self.state == DotState::Waiting {
+            0.55
+        } else {
+            1.0
+        };
+        let (r, g, b) = dot_color(self.state);
+        let dot_color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.dot.setBackgroundColor(Some(&dot_color.CGColor()));
+        self.dot.setOpacity(dot_alpha);
+        if self.state == DotState::NeedsYou {
+            self.ring.removeAllAnimations();
+            self.ring.setStrokeEnd(1.0);
+        }
+        CATransaction::commit();
+        self.animate_activity();
+    }
+
+    /// Breathes quietly in place of the ring while waiting or working; still with Reduce Motion.
+    fn animate_activity(&self) {
+        self.activity.removeAllAnimations();
+        if !self.state.active() {
+            return;
+        }
+        let (low, high, period) = match self.state {
+            DotState::Waiting => (0.15, 0.5, 2.2),
+            _ => (0.3, 0.9, 1.1),
+        };
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.activity.setOpacity(if motion::reduce_motion() {
+            if self.state == DotState::Waiting {
+                0.3
+            } else {
+                0.55
+            }
+        } else {
+            high as f32
+        });
+        CATransaction::commit();
+        if motion::reduce_motion() {
+            return;
+        }
+        let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+        // SAFETY: a layer's opacity is a number.
+        unsafe {
+            animation.setFromValue(Some(&NSNumber::new_f64(low)));
+            animation.setToValue(Some(&NSNumber::new_f64(high)));
+        }
+        animation.setDuration(period);
+        animation.setAutoreverses(true);
+        animation.setRepeatCount(f32::INFINITY);
+        self.activity
+            .addAnimation_forKey(&animation, Some(ns_string!("activity")));
+    }
+
     /// Lets the countdown run on from the time left. The window server turns the ring.
     fn start_countdown(&mut self, hooks: Hooks) {
+        if !self.state.counts_down() || self.running.is_some() || self.leaving {
+            return;
+        }
         self.run += 1;
         self.running = Some(Instant::now());
         let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("strokeEnd")));
@@ -429,7 +666,11 @@ impl Circle {
         self.run += 1;
         self.left = self.left.saturating_sub(started.elapsed());
         self.ring.removeAllAnimations();
-        self.set_ring(share(self.left));
+        self.set_ring(if self.state.counts_down() {
+            share(self.left)
+        } else {
+            1.0
+        });
     }
 
     fn set_ring(&self, end: f64) {
@@ -449,8 +690,13 @@ impl Circle {
         };
     }
 
-    /// Draws it `t` seconds into its motion, `y` up the screen.
-    fn draw(&mut self, t: f64, y: f64) {
+    /// Draws it `t` seconds into its motion, with the row at `base`.
+    fn draw(&mut self, t: f64, base: NSPoint) {
+        let t = if motion::reduce_motion() {
+            motion::MORPH
+        } else {
+            t
+        };
         let step = |from, to| motion::morph(t, from, to);
         self.now = Pose {
             centre: step(self.from.centre, self.to.centre),
@@ -459,11 +705,29 @@ impl Circle {
             alpha: step(self.from.alpha, self.to.alpha),
         };
         let width = snap(self.now.width);
-        let x = (self.now.centre - width / 2.0).round();
-        let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, SIZE));
+        let x = (self.now.centre + base.x - width / 2.0).round();
+        let frame = NSRect::new(NSPoint::new(x, base.y), NSSize::new(width, SIZE));
         self.panel.setFrame_display(frame, true);
         self.panel.setAlphaValue(self.now.alpha);
         self.label.setAlphaValue(self.now.text);
+    }
+}
+
+/// The key of the tmux window a click on a dot in `state` opens: a working dot with a lasting
+/// key, and no other.
+fn clicked_key<'a>(state: DotState, key: Option<&'a str>) -> Option<&'a str> {
+    match (state, key) {
+        (DotState::Working, Some(key)) => Some(key),
+        _ => None,
+    }
+}
+
+/// The colour of the dot in state `state`: green once completed well, white otherwise.
+fn dot_color(state: DotState) -> (f64, f64, f64) {
+    if state == DotState::Done {
+        GREEN
+    } else {
+        (1.0, 1.0, 1.0)
     }
 }
 
@@ -539,5 +803,52 @@ mod tests {
         assert_eq!(line("  Opened\nSafari. ").unwrap(), "Opened Safari.");
         assert!(line(" \n ").is_err());
         assert_eq!(line(&"a".repeat(500)).unwrap().chars().count(), MAX_REPORT);
+    }
+
+    #[test]
+    fn live_dots_keep_their_place_and_only_finished_ones_count_down() {
+        for live in [DotState::Waiting, DotState::Working, DotState::NeedsYou] {
+            assert!(live.live(), "{live:?}");
+            assert!(!live.counts_down(), "{live:?}");
+        }
+        for finished in [DotState::Done, DotState::Failed] {
+            assert!(!finished.live(), "{finished:?}");
+            assert!(finished.counts_down(), "{finished:?}");
+        }
+        assert!(DotState::Waiting.active() && DotState::Working.active());
+        assert!(!DotState::Done.active());
+        assert!(!DotState::Failed.active());
+        assert!(!DotState::NeedsYou.active());
+    }
+
+    #[test]
+    fn only_a_working_dot_is_clickable() {
+        assert_eq!(
+            clicked_key(DotState::Working, Some("session:tally-1")),
+            Some("session:tally-1")
+        );
+        assert_eq!(clicked_key(DotState::Working, None), None);
+        for state in [
+            DotState::Waiting,
+            DotState::Done,
+            DotState::Failed,
+            DotState::NeedsYou,
+        ] {
+            assert_eq!(clicked_key(state, Some("session:tally-1")), None, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_completed_dot_is_green() {
+        let (r, g, b) = dot_color(DotState::Done);
+        assert!(g > r && g > b && g > 0.7);
+        for state in [
+            DotState::Waiting,
+            DotState::Working,
+            DotState::Failed,
+            DotState::NeedsYou,
+        ] {
+            assert_eq!(dot_color(state), (1.0, 1.0, 1.0), "{state:?}");
+        }
     }
 }

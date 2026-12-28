@@ -1,4 +1,4 @@
-# Copy to ~/.config/earshot/config.toml and open Earshot again. Every key is optional.
+# Copy to ~/.config/huss/config.toml and open Huss again. Every key is optional.
 
 # Names and terms you say, spelled as they should be typed. Keep it to a few dozen.
 vocabulary = ["tmux", "Ghostty", "worktree", "cargo clippy"]
@@ -20,23 +20,45 @@ activity_feed = true
 [replacements]
 "ghosty" = "Ghostty"
 
+# The live monitor (tap right Option twice). It sends the transcript of what it hears, and a picture
+# of the screen when an answer needs one, to this model for its answers and its summary. The model has
+# to be quick and to read pictures. url is a server that speaks the Anthropic Messages API and takes
+# the key in key_file as a bearer token; with url empty nothing is sent, and the summary is the
+# plain transcript.
+[monitor]
+model = "deepseek-v4.1-flash-low"
+url = ""
+key_file = "~/.config/huss/key"
+
+# Inline suggestions in the box to type to the director, off unless turned on. After a short pause
+# in typing, the next few words are asked of a quick model and shown as grey ghost text: Tab or
+# Right arrow takes them, Esc (or typing on) clears them. The model must answer quickly and without
+# thinking; suggestions that fail or take longer than 2 seconds are dropped silently.
+[autocomplete]
+enabled = false
+model = "deepseek-v4.1-flash-low"
+url = ""
+key_file = "~/.config/huss/key"
+
 # Voice commands (hold right Shift). All keys below are optional and show the defaults.
-# A command goes to the Claude Roost director, an ongoing session in a tmux window of its own that
+# A command goes to the director, an ongoing session in a tmux window of its own that
 # starts afresh after 30 quiet minutes. It is a full Claude Code session, with a shell, files, the web
-# and your own MCP servers. Through Earshot's own MCP server (`earshot mcp`) it can also open apps and
+# and your own MCP servers. Through Huss's own MCP server (`huss mcp`) it can also open apps and
 # URLs, make an app full screen, run Raycast scripts, start, read and message Claude sessions, and ask
 # you questions in the capsule (keys 1-4, or hold right Shift). Right Option is always dictation.
-# When Pageboy is installed it also
-# gets Pageboy's Chrome tools for driving Chrome and reading web pages, and when cue is installed
-# it gets cue's computer-use tools for reading and driving the front window of any app.
+# When Pageboy is installed it also gets Pageboy's Chrome tools for driving Chrome and reading web
+# pages. When cue is installed it gets cue's computer-use tools for reading and driving the front
+# window of any app; when caddy is installed it can also hand a whole computer-use goal to the Mac
+# operator (`caddy operate --json`) in the background.
 [commands]
-# Folders scanned for Claude Roost sessions, each up to one level of nesting.
+# Folders scanned for projects to start Claude in, each up to one level of nesting.
 # Worktrees (*-wt) and hidden folders are skipped.
-roots = ["~/Documents/05-dev", "~/Documents/03-cerulean"]
+roots = ["~/Developer", "~/Projects", "~/Code", "~/dev", "~/src"]
 # Folders scanned up to three levels deep for Raycast script commands (files with a
 # @raycast.schemaVersion and @raycast.title header). Empty means the same as roots.
 raycast_roots = []
-# Program and arguments that start Claude: the voice director, and sessions started by it. A
+# Program and arguments that start Claude; when claude-roost, the default, is not installed, plain
+# `claude` is used. They start the voice director, and sessions started by it. A
 # task said after "in <folder>" is appended as the prompt. One-shot runs add
 # `--permission-mode auto -p` before it and close their pane on exit.
 claude_command = ["claude-roost"]
@@ -50,24 +72,33 @@ director_command = []
 # program below is found; empty disables them. See https://github.com/harrychangtw/pageboy.
 pageboy_command = ["pageboy", "mcp"]
 # Program and arguments for cue's MCP server, which gives the director computer-use tools for the
-# front window of any app on the Mac (read_screen, act, look). The tools are added only when the
-# program below is found; empty disables them. cue needs Accessibility (read_screen, act) and,
-# for look, Screen Recording; run `cue doctor` to check.
-cue_command = ["cue", "mcp"]
+# front window of any app on the Mac (read_screen, act, look). With the default `caddy mcp`, caddy
+# is used when it is installed and `cue mcp` otherwise; the server is named `cue` either way so the
+# tool names stay the same. The tools are added only when the program is found; empty disables them.
+# cue needs Accessibility (read_screen, act) and, for look, Screen Recording; run `cue doctor` to
+# check.
+cue_command = ["caddy", "mcp"]
+# Program and arguments for the Mac operator, which carries out one rough computer-use goal in the
+# background for any app on the Mac. The director calls `operate_mac` with the goal; its steps show
+# as activity, its questions come to the capsule like ask_user, and when it finishes the director
+# is woken with its summary. The tool is added only when the program is found; empty disables it.
+# The command is run with `--goal <goal>` appended.
+operator_command = ["caddy", "operate", "--json"]
 # Where a Claude session starts: "tmux" (the default) puts every Claude session in one tmux
 # session as split panes, and opens a Ghostty window attached to it; "ghostty" opens a new
 # Ghostty window instead.
 claude_launcher = "tmux"
 # Name of the tmux session that holds the director and the "tmux" launcher's sessions.
 tmux_session = "claude"
-# Earshot watches every session the director starts. When one finishes its turn, fails or needs
+# Huss watches every session the director starts. When one finishes its turn, fails or needs
 # you in its window, you get its report, and the director is woken with a notice naming the
 # session (typed into its window, or into a fresh session if it has rested) so it reads the
-# session and reports back on the capsule. false turns those notices off; the session's own
-# report still shows.
+# session and reports back on the capsule. For the sessions started for one request, the notices
+# say which are still outstanding, and the last one asks the director for one combined report.
+# false turns those notices off; the session's own report still shows.
 watch_sessions = true
 
 # Spoken alias = an indexed folder name or a path to add. Uncomment and edit.
 [commands.folders]
 # "idea lab" = "idea-lab"
-# "e-shop" = "~/Documents/05-dev/earshot"
+# "e-shop" = "~/work/shop"

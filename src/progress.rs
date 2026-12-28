@@ -35,7 +35,7 @@ const SHIMMER_PERIOD: f64 = 1.8;
 /// The narrowest the pill is while a line of work is under way, and the width its rows below are
 /// laid out in. A wider status still grows the pill; below this the text keeps its left edge and
 /// the count its right edge while work moves on, and opening the rows below changes nothing.
-pub const WIDTH: f64 = 360.0;
+pub const WIDTH: f64 = crate::place::WORK;
 /// The space between the text and the count when the text leaves no more room for it.
 const COUNT_GAP: f64 = 10.0;
 /// The token count.
@@ -122,6 +122,8 @@ pub struct Progress {
     text_width: Glide,
     width: Glide,
     count: Option<Count>,
+    /// The width of the box the line is joined to, or 0: the count keeps to its right edge.
+    least: f64,
 }
 
 impl Progress {
@@ -144,6 +146,7 @@ impl Progress {
             text_width: Glide::still(0.0),
             width: Glide::still(0.0),
             count: None,
+            least: 0.0,
         };
         progress.say(text, false, mtm);
         progress
@@ -152,6 +155,11 @@ impl Progress {
     /// The width of the whole line once it is still.
     pub fn width(&self) -> f64 {
         self.width.to
+    }
+
+    /// The width it would have with no box joined to it.
+    pub fn natural_width(&self) -> f64 {
+        pill_width(self.text_width.to, self.count.as_ref().map(|c| c.width()))
     }
 
     /// The width of the whole line now.
@@ -207,12 +215,23 @@ impl Progress {
         }
     }
 
+    /// Makes the line at least `width` wide.
+    pub fn widen(&mut self, width: f64, animate: bool) {
+        if self.least != width {
+            self.least = width;
+            self.resize(Instant::now(), animate && !reduce_motion());
+        }
+    }
+
     /// Heads for the width that the text and the count need, no less than [`WIDTH`]: an even one,
     /// like the capsule's.
     fn resize(&mut self, now: Instant, animate: bool) {
         let count = self.count.as_ref().map(|c| c.width());
-        self.width
-            .head(pill_width(self.text_width.to, count), now, animate);
+        let width = pill_width(self.text_width.to, count).max(self.least);
+        // Already on its way there, it keeps its pace.
+        if width != self.width.to || !animate {
+            self.width.head(width, now, animate);
+        }
     }
 
     /// Draws the line as it is now. Returns whether something still moves.
@@ -254,12 +273,10 @@ impl Progress {
 }
 
 /// The width of the pill for a line whose text is `text_width` wide, with a count `count_width`
-/// wide when there is one. It is never under [`WIDTH`], and always even so its edges move a whole
-/// point at a time from its centre.
+/// wide when there is one. It is never under [`WIDTH`], and grows a whole step at a time.
 fn pill_width(text_width: f64, count_width: Option<f64>) -> f64 {
     let count = count_width.map_or(0.0, |width| COUNT_GAP + width);
-    let width = (2.0 * PADDING + text_width + count).max(WIDTH);
-    (width / 2.0).ceil() * 2.0
+    crate::place::step((2.0 * PADDING + text_width + count).max(WIDTH))
 }
 
 /// The count: a column for each character, all seen through one slit.
@@ -694,13 +711,12 @@ mod tests {
         assert_eq!(pill_width(80.0, None), WIDTH);
         assert_eq!(pill_width(80.0, Some(30.0)), WIDTH);
         assert_eq!(pill_width(200.0, Some(40.0)), WIDTH);
-        // Only a line longer than the pill holds grows it, and then by whole points.
+        // Only a line longer than the pill holds grows it, and then by a whole step.
         let text = WIDTH - 2.0 * PADDING - COUNT_GAP - 32.0;
         let grown = pill_width(text + 1.0, Some(32.0));
         assert!(grown > WIDTH);
-        assert_eq!(grown % 2.0, 0.0);
-        let needed = 2.0 * PADDING + text + 1.0 + COUNT_GAP + 32.0;
-        assert_eq!(grown, (needed / 2.0).ceil() * 2.0);
+        assert_eq!(grown, crate::place::PANEL);
+        assert_eq!(pill_width(text + 40.0, Some(32.0)), grown);
     }
 
     #[test]

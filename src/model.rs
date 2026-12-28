@@ -120,7 +120,7 @@ fn download_one(pinned: &Pinned, dir: &Path) -> Result<(), String> {
 }
 
 /// Downloads the model and projector once and checks their hashes. The only code here that uses
-/// the network, and only `earshot download` runs it.
+/// the network, and only `huss download` runs it.
 pub fn download() -> Result<(), String> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -178,7 +178,7 @@ fn backend() -> Result<&'static LlamaBackend, String> {
     if let Some(backend) = BACKEND.get() {
         return Ok(backend);
     }
-    // ggml logs every Metal pipeline it compiles and every tensor it loads. Earshot's own
+    // ggml logs every Metal pipeline it compiles and every tensor it loads. Huss's own
     // messages on stderr are all a user should see, so this goes before the backend starts.
     llama_cpp_2::send_logs_to_tracing(llama_cpp_2::LogOptions::default().with_logs_enabled(false));
     let backend = LlamaBackend::init().map_err(|e| e.to_string())?;
@@ -240,7 +240,9 @@ impl Model {
         if samples.is_empty() {
             return Ok(String::new());
         }
-        let bitmap = MtmdBitmap::from_audio_data(samples).map_err(|e| e.to_string())?;
+        // Faint speech (another app's processing, a far microphone) is lifted before the model.
+        let samples = crate::audio::lifted(samples);
+        let bitmap = MtmdBitmap::from_audio_data(&samples).map_err(|e| e.to_string())?;
         let input = MtmdInputText {
             text: self.prompt.clone(),
             add_special: true,
@@ -288,7 +290,7 @@ mod tests {
 
     /// A fresh directory with `part` holding "abc".
     fn setup(name: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("earshot-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("huss-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("part"), "abc").unwrap();
         (dir.join("part"), dir)

@@ -4,15 +4,21 @@
 //! up long enough. When the user talks while a command is under way, the pill grows a second row:
 //! the work on the first, the voice below it. A command that takes a while opens rows of what the
 //! director does there instead (see [`crate::feed`]). A status or a question or a reply morphs it from whatever size it has. It never
-//! takes focus, and takes the pointer only for a reply too long to show at once, which scrolls.
+//! takes focus, and takes the pointer while the pointer is on it, so a drag anywhere on its surface
+//! moves it; rows that wait keep their clicks and long content keeps its scroll.
 //! A downward scroll over an expanded card or the director's rows folds it back, and an upward
 //! scroll over the compact pill opens it again. A question card is never changed by a scroll.
 //! Main thread only.
 
 use crate::audio;
+use crate::compose;
 use crate::content::{Content, ROW};
 use crate::feed::{self, Activity, Feed};
-use crate::motion::{self, Line, reduce_motion};
+use crate::grip::{self, Drag};
+use crate::monitor::View;
+use crate::motion::{self, Line, Track, reduce_motion};
+use crate::place::{self, PANEL};
+use crate::queue::{self, Queue};
 use crate::quiet::{Look, Quiet};
 use crate::session::{AskPhase, Status, Voice};
 use crate::waveform::{self, WAVE_PADDING, Waveform};
@@ -20,30 +26,40 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBeep, NSColor, NSEvent, NSEventMask, NSEventPhase, NSPanel, NSScreen,
-    NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask,
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
 };
-use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSTimer};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSApplication, NSAppearanceNameDarkAqua,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep, NSColor, NSEvent, NSEventMask,
+    NSEventPhase, NSPanel, NSScreen, NSScrollView, NSStatusWindowLevel, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask,
+};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSTimer};
 use objc2_quartz_core::{CALayer, CATransaction};
+use std::cell::Cell;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) const HEIGHT: f64 = 40.0;
-/// Distance from the bottom of the usable screen.
-pub(crate) const BOTTOM: f64 = 48.0;
+/// How round the corners are, of the pill and of the cards.
+pub(crate) const RADIUS: f64 = HEIGHT / 2.0;
 /// Width of the line around the capsule.
-pub(crate) const OUTLINE: f64 = 2.0;
+const OUTLINE: f64 = 2.0;
+/// The live monitor's red dot, how far it stands from the capsule's left end, and the room it takes
+/// from the bars.
+const DOT: f64 = 7.0;
+const DOT_LEFT: f64 = 15.0;
+const DOT_ROOM: f64 = 20.0;
 /// The outline colour, #181818.
 const OUTLINE_RED_GREEN_BLUE: f64 = 24.0 / 255.0;
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
 /// Seconds between looks at whether the user is busy with a reply card, and whether its time is up.
 const LOOK: f64 = 0.25;
 /// Seconds between waveform steps. The timer runs only while the microphone is open.
-const TICK: f64 = 0.05;
+pub(crate) const TICK: f64 = 0.05;
 /// Seconds between frames of the pill's motion: every refresh of a 120 Hz screen. The timer runs
 /// only while something moves.
 pub(crate) const FRAME: f64 = 1.0 / 120.0;
@@ -64,6 +80,10 @@ pub struct Hooks {
     /// A vertical scroll over the pill at pointer `(.0, .1)`, by `(.2, .3)` points: fold what is
     /// expanded, or open a folded reply card again.
     pub scroll: fn(f64, f64, f64, f64),
+    /// A message that waits was clicked: send what waits now.
+    pub send_now: fn(),
+    /// What the user does to move the capsule by dragging its surface.
+    pub mv: grip::Move,
 }
 
 /// What the session is asked to do for a scroll over the pill.
@@ -91,6 +111,8 @@ enum Anim {
     Morph { start: Instant, from: NSSize },
     /// Fading away as it is.
     Fade { start: Instant },
+    /// Closing down onto the box to type in, which stays.
+    Fold { start: Instant, from: f64 },
     /// Contracted to processing width with the dash gliding out and back, since the key was
     /// released. On a question card the card stays and the bars at its foot contract instead.
     Process {
@@ -121,17 +143,96 @@ impl Anim {
             Anim::Enter { start, .. }
             | Anim::Morph { start, .. }
             | Anim::Fade { start }
+            | Anim::Fold { start, .. }
             | Anim::Process { start, .. }
             | Anim::Exit { start, .. } => Some(start),
         }
     }
 }
 
+define_class!(
+    // SAFETY: NSView has no subclassing requirements that this breaks, and Drag does not
+    // implement Drop.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Drag]
+    /// The capsule's whole surface: dragging anywhere on it moves the capsule, while the rows
+    /// that wait and scrollable content keep working.
+    struct Surface;
+
+    impl Surface {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.ivars().down(event.clickCount());
+        }
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, _event: &NSEvent) {
+            self.ivars().dragged();
+        }
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            self.ivars().up();
+        }
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+        /// Lets a click on a row that waits through to it, and takes every other click itself.
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, at: NSPoint) -> Option<Retained<NSView>> {
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: at] };
+            match hit {
+                Some(hit) if queue::takes_clicks(&hit) => Some(hit),
+                Some(_) => {
+                    let view: &NSView = self;
+                    Some(view.retain())
+                }
+                None => None,
+            }
+        }
+        /// Hands a scroll to the scrollable content under the pointer, which the hit test took
+        /// the wheel away from.
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let view: &NSView = self;
+            let at = view.convertPoint_fromView(event.locationInWindow(), None);
+            if let Some(scroll) = scroll_at(view, at) {
+                let _: () = unsafe { msg_send![&*scroll, scrollWheel: event] };
+            } else {
+                let _: () = unsafe { msg_send![super(self), scrollWheel: event] };
+            }
+        }
+    }
+);
+
+/// The scroll view under `at`, in the coordinates of `root`, if there is one.
+pub(crate) fn scroll_at(root: &NSView, at: NSPoint) -> Option<Retained<NSView>> {
+    for view in root.subviews().iter() {
+        if view.isHidden() {
+            continue;
+        }
+        let point = view.convertPoint_fromView(at, Some(root));
+        let size = view.bounds().size;
+        if !(0.0..size.width).contains(&point.x) || !(0.0..size.height).contains(&point.y) {
+            continue;
+        }
+        if view.isKindOfClass(NSScrollView::class()) {
+            return Some(view.retain());
+        }
+        if let Some(found) = scroll_at(&view, point) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 pub struct Overlay {
     panel: Retained<NSPanel>,
     waveform: Waveform,
-    /// The view the content goes in.
-    tint: Retained<NSView>,
+    /// The capsule's surface, which takes a drag across all of it.
+    surface: Retained<Surface>,
+    /// The pointer is on the capsule, so its surface takes the pointer to be dragged.
+    hovered: Cell<bool>,
     /// The text or card on show, and the one before it while it fades out.
     content: Option<Content>,
     outgoing: Option<Content>,
@@ -149,6 +250,11 @@ pub struct Overlay {
     glass: Retained<CALayer>,
     tint_layer: Retained<CALayer>,
     hooks: Hooks,
+    /// The bars are the live monitor's.
+    watching: bool,
+    /// Room for the monitor's red dot, left of the bars on show.
+    lead: f64,
+    dot: Retained<CALayer>,
     /// Counts status changes, so a message's timer never hides what came after it.
     shown: u64,
     anim: Anim,
@@ -170,6 +276,20 @@ pub struct Overlay {
     fold_pending: Option<Fold>,
     /// The director's rows were folded by a downward scroll, until the next command.
     feed_folded: bool,
+    /// The capsule's own size, without the room for the box below it.
+    body: Cell<NSSize>,
+    /// The size of the box to type in, while it is joined to the capsule's foot.
+    boxed: Option<NSSize>,
+    /// The room for that box, and the least width it leaves the capsule.
+    foot: Track,
+    span: Track,
+    /// What the bars and the dash are drawn in: it stands on the box.
+    stage: Retained<CALayer>,
+    /// What the director's rows are drawn in: it stands on the messages that wait.
+    rows: Retained<CALayer>,
+    /// The messages that wait for the director, and how far their rows have faded in.
+    queue: Queue,
+    queued: Track,
 }
 
 impl Overlay {
@@ -182,16 +302,37 @@ impl Overlay {
         let tint_layer = tint
             .layer()
             .expect("the tint view draws its background in a layer");
-        tint_layer.addSublayer(&waveform.layer);
-        tint_layer.addSublayer(&line.layer);
-        tint_layer.addSublayer(&feed.layer);
+        let (stage, rows) = (CALayer::new(), CALayer::new());
+        stage.addSublayer(&waveform.layer);
+        stage.addSublayer(&line.layer);
+        let dot = CALayer::new();
+        dot.setFrame(NSRect::new(
+            NSPoint::new(DOT_LEFT, (HEIGHT - DOT) / 2.0),
+            NSSize::new(DOT, DOT),
+        ));
+        dot.setCornerRadius(DOT / 2.0);
+        dot.setBackgroundColor(Some(&NSColor::systemRedColor().CGColor()));
+        dot.setHidden(true);
+        stage.addSublayer(&dot);
+        rows.addSublayer(&feed.layer);
+        tint_layer.addSublayer(&stage);
+        tint_layer.addSublayer(&rows);
+        let surface = Surface::alloc(mtm).set_ivars(Drag::new(hooks.mv));
+        // SAFETY: NSView's designated initialiser.
+        let surface: Retained<Surface> =
+            unsafe { msg_send![super(surface), initWithFrame: frame] };
+        surface.setAutoresizingMask(stretch());
+        let queue = Queue::new(hooks.send_now, mtm);
+        surface.addSubview(&queue.view);
+        tint.addSubview(&surface);
         let glass = glass
             .layer()
             .expect("the glass view is told to use a layer");
         Overlay {
             panel,
             waveform,
-            tint,
+            surface,
+            hovered: Cell::new(false),
             content: None,
             outgoing: None,
             timer: None,
@@ -204,6 +345,9 @@ impl Overlay {
             glass,
             tint_layer,
             hooks,
+            watching: false,
+            lead: 0.0,
+            dot,
             shown: 0,
             anim: Anim::Still,
             bars_hidden: false,
@@ -214,7 +358,208 @@ impl Overlay {
             scroll_monitors: Vec::new(),
             fold_pending: None,
             feed_folded: false,
+            body: Cell::new(frame.size),
+            boxed: None,
+            foot: Track::at(0.0),
+            span: Track::at(0.0),
+            stage,
+            rows,
+            queue,
+            queued: Track::at(0.0),
         }
+    }
+
+    /// The width the box to type in has to be to join what is on show.
+    pub fn box_width(&self) -> f64 {
+        self.content
+            .as_ref()
+            .filter(|_| self.staying())
+            .map_or(PANEL, |content| content.natural_width().max(PANEL))
+    }
+
+    /// Joins the box to type in, `size` large, to the foot of the capsule, or lets go of it with
+    /// `None`. The capsule is one surface around both: it makes room for the box, which draws
+    /// itself on top, and takes its width.
+    pub fn set_box(&mut self, size: Option<NSSize>) {
+        if self.boxed == size {
+            return;
+        }
+        let before = self.boxed;
+        self.boxed = size;
+        if size.is_none() && matches!(self.anim, Anim::Fold { .. }) {
+            self.finish_exit();
+        }
+        let up = self.panel.isVisible();
+        let time = match (up && !reduce_motion(), before.is_some() && size.is_some()) {
+            (false, _) => 0.0,
+            (true, true) => compose::GROW,
+            (true, false) => motion::MORPH,
+        };
+        self.foot.go(size.map_or(0.0, |size| size.height), time);
+        let wide = self.surface_width();
+        match size {
+            Some(size) => {
+                if before.is_none() {
+                    self.span = Track::at(if up { wide } else { size.width });
+                }
+                self.span.go(size.width, time);
+            }
+            // The content takes over the width it had, and brings it to its own.
+            None if self.content.is_some() || self.waving() => {
+                self.body.set(NSSize::new(wide, self.body.get().height));
+                self.span = Track::at(0.0);
+            }
+            None => self.span.go(self.body.get().width, time),
+        }
+        if let Some(content) = self.content.as_mut() {
+            content.set_box(size.map(|size| size.width), time > 0.0);
+        }
+        if self.waving() {
+            // The bars go on, over the width there is for them now.
+            let to = self.wave_width();
+            let from = self.body.get();
+            if from.width != to {
+                self.waveform.fit(from.width.max(to) - self.lead);
+                self.anim = Anim::Enter {
+                    start: Instant::now(),
+                    from,
+                    to,
+                };
+            }
+        }
+        if self.staying() {
+            self.follow_content();
+        } else if up {
+            self.motion_tick();
+            self.start_motion_timer();
+        }
+    }
+
+    /// The width of a recording with nothing else on show: it spans the box to type in.
+    fn wave_width(&self) -> f64 {
+        let own = motion::FULL + if self.watching { DOT_ROOM } else { 0.0 };
+        self.boxed.map_or(own, |size| size.width.max(own))
+    }
+
+    /// Whether a dictation is on show here.
+    pub fn voicing(&self) -> bool {
+        self.staying()
+            && match &self.content {
+                Some(content) => content.voice().is_some(),
+                None => !self.watching,
+            }
+    }
+
+    /// Whether the bars of a recording are all there is on show.
+    fn waving(&self) -> bool {
+        self.content.is_none() && self.bars_live()
+    }
+
+    /// The capsule on the screen, while it is up.
+    pub fn surface(&self) -> Option<NSRect> {
+        self.panel.isVisible().then(|| self.panel.frame())
+    }
+
+    /// The number that an answer typed to question `ask` has on its card.
+    pub fn next_number(&self, ask: u64) -> Option<usize> {
+        self.content.as_ref()?.next_number(ask)
+    }
+
+    /// The size content `content` takes on show: its own, widened to the box when one is joined
+    /// to it, without what the box covers.
+    fn target(&self, content: &Content) -> NSSize {
+        let least = self.boxed.map_or(0.0, |size| size.width);
+        NSSize::new(
+            content.size.width.max(least),
+            content.size.height - content.trim(),
+        )
+    }
+
+    /// The width of the whole surface: the capsule's own, or the box's when that is wider.
+    fn surface_width(&self) -> f64 {
+        self.body.get().width.max(snap(self.span.now()))
+    }
+
+    /// The capsule has been moved: it goes with its place, which may still be on its way.
+    pub fn follow_place(&mut self) {
+        if self.panel.isVisible() {
+            self.motion_tick();
+            self.start_motion_timer();
+        }
+    }
+
+    /// Message `id` waits for the director and says `text`, or waits no longer.
+    pub fn queue(&mut self, id: u64, text: Option<&str>) {
+        if self.queue.set(id, text, self.panel.mtm()) {
+            self.queue.unlay();
+            if self.staying() && self.fit_feed() {
+                self.follow_content();
+            }
+            self.sync_mouse();
+        }
+    }
+
+    /// Takes the pointer while it hovers over the capsule to be dragged, or where there is
+    /// something to scroll or to click.
+    fn sync_mouse(&self) {
+        let wants = self.staying()
+            && (self.hovered.get()
+                || self.dragging()
+                || self
+                    .content
+                    .as_ref()
+                    .is_some_and(|c| c.scrolls || c.queueing()));
+        self.panel.setIgnoresMouseEvents(!wants);
+    }
+
+    /// Whether a drag from the capsule's surface is under way.
+    pub fn dragging(&self) -> bool {
+        self.surface.ivars().moved()
+    }
+
+    /// The pointer is on the capsule, or has left it: while it is on, the whole surface drags
+    /// the capsule.
+    pub fn set_hovered(&mut self, on: bool) {
+        if self.hovered.replace(on) != on {
+            self.sync_mouse();
+        }
+    }
+
+    /// Takes a pill that is on its way out off the screen, for the box to unfold from: its size
+    /// and opacity. `None` when it is gone already, or stays.
+    pub fn give_way(&mut self) -> Option<(NSSize, f64)> {
+        if !self.panel.isVisible() || self.staying() {
+            return None;
+        }
+        let mut size = self.panel.frame().size;
+        size.height -= place::crown();
+        let alpha = f64::from(self.glass.opacity());
+        self.finish_exit();
+        Some((size, alpha))
+    }
+
+    /// Whether something is on show that a sent message must not replace.
+    pub fn occupied(&self) -> bool {
+        self.staying()
+    }
+
+    /// Takes the place of the box a message was typed in, looking just like it: `view`, `size`
+    /// large. The next status morphs the pill from there, and the message rises out of it.
+    pub fn adopt(&mut self, view: Retained<NSView>, size: NSSize) {
+        self.cancel_motion();
+        self.drop_content();
+        self.restore_capsule();
+        self.hide_waveform();
+        self.resize = None;
+        self.dash = None;
+        self.boxed = None;
+        self.foot = Track::at(0.0);
+        self.span = Track::at(0.0);
+        let content = Content::sent(view, size);
+        self.add(&content);
+        self.content = Some(content);
+        self.place(size.width, size.height);
+        self.panel.orderFrontRegardless();
     }
 
     /// Counts the tokens written so far beside the progress on show. Only the number changes: the
@@ -254,9 +599,9 @@ impl Overlay {
         let Some(content) = self.content.as_mut() else {
             return false;
         };
-        let before = content.feeding();
-        content.set_feed(due);
-        content.feeding() != before
+        let before = content.size;
+        content.set_rows(due, self.queue.room());
+        content.size != before
     }
 
     /// Another command is under way: its count and its rows start from nothing.
@@ -271,8 +616,12 @@ impl Overlay {
 
     /// Brings the capsule to the size of content that changed in place, and plays its motion.
     fn follow_content(&mut self) {
-        let from = self.panel.frame().size;
-        if self.content.as_ref().is_some_and(|c| c.size != from) {
+        let from = self.body.get();
+        if self
+            .content
+            .as_ref()
+            .is_some_and(|c| self.target(c) != from)
+        {
             let start = Instant::now();
             if matches!(self.anim, Anim::Process { .. }) {
                 self.resize = Some((start, from));
@@ -290,8 +639,7 @@ impl Overlay {
         self.fold_pending = None;
         self.change(status);
         self.time_reply(status);
-        let scrolls = self.staying() && self.content.as_ref().is_some_and(|c| c.scrolls);
-        self.panel.setIgnoresMouseEvents(!scrolls);
+        self.sync_mouse();
         self.sync_scroll_monitor();
     }
 
@@ -329,7 +677,7 @@ impl Overlay {
     /// scroll for itself until it reaches its top; the director's rows fold and open right here.
     /// A question card is never folded or dismissed.
     pub fn scrolled(&mut self, at: (f64, f64), dx: f64, dy: f64) -> Option<Fold> {
-        if self.fold_pending.is_some() || !holds(self.panel.frame(), at) {
+        if self.fold_pending.is_some() || !holds(self.body_frame(), at) {
             return None;
         }
         if scrolls_down(dx, dy) {
@@ -443,6 +791,11 @@ impl Overlay {
         ) {
             self.tokens = None;
         }
+        let watched = self.watching;
+        self.watching = matches!(
+            status,
+            Status::Monitor(View::Listening | View::Answer(_))
+        );
         match status {
             Status::Idle => {
                 self.fade_out();
@@ -469,14 +822,17 @@ impl Overlay {
                             };
                         }
                     }
-                    Anim::Exit { .. } | Anim::Fade { .. } => {}
+                    Anim::Exit { .. } | Anim::Fade { .. } | Anim::Fold { .. } => {}
                     _ => self.start_exit(Instant::now()),
                 }
             }
-            Status::Listening | Status::CommandListening => {
+            Status::Listening
+            | Status::CommandListening
+            | Status::Monitor(View::Listening) => {
                 let command = matches!(status, Status::CommandListening);
                 // Upgrading a dictation to a command keeps the unfold already under way.
-                let already = self.panel.isVisible()
+                let already = watched == self.watching
+                    && self.panel.isVisible()
                     && self.content.is_none()
                     && !self.bars_hidden
                     && !self.waveform.layer.isHidden()
@@ -487,20 +843,26 @@ impl Overlay {
                     self.start_timer();
                     return;
                 }
-                let from = self.shown_size();
+                let mut from = self.shown_size();
                 // The command it was said over is done: only the second row stays, as it is.
                 let to = match &self.content {
                     Some(content) if self.staying() && content.working() => {
-                        content.size.width.max(motion::FULL)
+                        content.size.width.max(self.wave_width())
                     }
-                    _ => motion::FULL,
+                    _ => self.wave_width(),
                 };
+                if self.boxed.is_some() && !self.staying() {
+                    // They rise out of the box, which keeps its width.
+                    from.width = to;
+                }
+                let lead = if self.watching { DOT_ROOM } else { 0.0 };
                 if self.bars_live() {
-                    self.waveform.fit(to);
+                    self.waveform.fit(to - lead);
                 } else {
-                    self.waveform.clear(to);
+                    self.waveform.clear(to - lead);
                     self.show_waveform();
                 }
+                self.set_lead(lead);
                 self.retire_content();
                 self.anim = Anim::Enter {
                     start: Instant::now(),
@@ -532,7 +894,7 @@ impl Overlay {
                 // A very short hold may still be unfolding, or a previous exit still closing:
                 // carry on from the capsule's current width.
                 let from = if self.panel.isVisible() {
-                    self.panel.frame().size.width
+                    self.body.get().width
                 } else {
                     motion::FULL
                 };
@@ -560,13 +922,32 @@ impl Overlay {
                 let when = DispatchTime::try_from(MESSAGE_TIME).unwrap_or(DispatchTime::NOW);
                 let _ = DispatchQueue::main().after(when, move || expire(shown));
             }
+            Status::Monitor(view) => {
+                let content = Content::monitor(view, self.panel.mtm());
+                let live = watched && self.bars_live();
+                self.present(content);
+                if self.watching {
+                    // The bars there are go on; they are not a new recording.
+                    let to = self.content_width() - DOT_ROOM;
+                    self.waveform.set_command(false);
+                    if live {
+                        self.waveform.fit(to);
+                    } else {
+                        self.waveform.clear(to);
+                        self.show_waveform();
+                    }
+                    self.set_lead(DOT_ROOM);
+                    self.motion_tick();
+                    self.start_timer();
+                }
+            }
             Status::Reply(view) => {
                 // The card stays as it is, scrolled where it was, when only the microphone opens
                 // or closes.
                 if self.staying() && self.content.as_mut().is_some_and(|c| c.relisten(view)) {
                     self.anim = Anim::Morph {
                         start: Instant::now(),
-                        from: self.panel.frame().size,
+                        from: self.body.get(),
                     };
                     self.start_motion_timer();
                 } else {
@@ -587,8 +968,19 @@ impl Overlay {
                 {
                     return;
                 }
-                let content = Content::question(view, self.panel.mtm());
-                self.present(content);
+                // The same question in another phase changes in place.
+                if self.staying() && self.content.as_mut().is_some_and(|c| c.rephase(view)) {
+                    self.leave_glide();
+                    self.anim = Anim::Morph {
+                        start: Instant::now(),
+                        from: self.body.get(),
+                    };
+                    self.motion_tick();
+                    self.start_motion_timer();
+                } else {
+                    let content = Content::question(view, self.panel.mtm());
+                    self.present(content);
+                }
                 match view.phase {
                     AskPhase::Idle => {}
                     // A spoken answer looks just like dictation, at the foot of the card.
@@ -643,7 +1035,7 @@ impl Overlay {
             // The bars there are merge into the dash; without any it just appears.
             self.bars_hidden = !bars;
             let start = Instant::now();
-            self.resize = Some((start, self.panel.frame().size));
+            self.resize = Some((start, self.body.get()));
             self.anim = Anim::Process {
                 start,
                 from: self.content_width(),
@@ -688,7 +1080,7 @@ impl Overlay {
         if !self.content.as_ref().is_some_and(Content::working) {
             return false;
         }
-        self.resize = Some((Instant::now(), self.panel.frame().size));
+        self.resize = Some((Instant::now(), self.body.get()));
         self.retire_content();
         self.anim = Anim::Process {
             start,
@@ -712,28 +1104,23 @@ impl Overlay {
         self.line.reset();
         self.anim = Anim::Morph {
             start: Instant::now(),
-            from: self.panel.frame().size,
+            from: self.body.get(),
         };
     }
 
     /// Brings up `content`, morphing the capsule from the size it has to the content's. A pill
     /// that was hidden opens from the circle.
-    fn present(&mut self, content: Content) {
+    fn present(&mut self, mut content: Content) {
         let from = self.shown_size();
         if self.bars_hidden || !self.staying() {
             self.hide_waveform();
         }
         self.dash = None;
         self.restore_capsule();
-        // The same question in another phase changes in place.
-        let asked = content.asked();
-        let same = asked.is_some() && self.content.as_ref().and_then(Content::asked) == asked;
         self.retire_content();
-        if same && let Some(old) = self.outgoing.take() {
-            old.view.removeFromSuperview();
-        }
-        content.view.setAlphaValue(if same { 1.0 } else { 0.0 });
-        self.tint.addSubview(&content.view);
+        content.set_box(self.boxed.map(|size| size.width), false);
+        content.view.setAlphaValue(0.0);
+        self.add(&content);
         self.content = Some(content);
         self.anim = Anim::Morph {
             start: Instant::now(),
@@ -748,13 +1135,34 @@ impl Overlay {
     fn content_width(&self) -> f64 {
         self.content
             .as_ref()
-            .map_or(motion::FULL, |content| content.size.width)
+            .map_or(motion::FULL, |content| self.target(content).width)
+    }
+
+    /// Puts `content` in the capsule, below what takes clicks.
+    fn add(&self, content: &Content) {
+        self.surface.addSubview_positioned_relativeTo(
+            &content.view,
+            NSWindowOrderingMode::Below,
+            Some(&self.queue.view),
+        );
+    }
+
+    /// The capsule on the screen, without the box below it.
+    fn body_frame(&self) -> NSRect {
+        let mut frame = self.panel.frame();
+        let foot = self.foot.now().min(frame.size.height);
+        frame.origin.y += foot;
+        frame.size.height -= foot;
+        frame
     }
 
     /// The capsule's size now, or the circle it opens from when it is hidden or on its way out.
+    /// With the box to type in open it opens from that.
     fn shown_size(&self) -> NSSize {
-        if self.staying() {
-            self.panel.frame().size
+        if self.staying() || matches!(self.anim, Anim::Fold { .. }) {
+            self.body.get()
+        } else if let Some(size) = self.boxed {
+            NSSize::new(size.width, 0.0)
         } else {
             NSSize::new(motion::BLOB, HEIGHT)
         }
@@ -762,7 +1170,11 @@ impl Overlay {
 
     /// Whether the pill is up and not already leaving.
     fn staying(&self) -> bool {
-        self.panel.isVisible() && !matches!(self.anim, Anim::Exit { .. } | Anim::Fade { .. })
+        self.panel.isVisible()
+            && !matches!(
+                self.anim,
+                Anim::Exit { .. } | Anim::Fade { .. } | Anim::Fold { .. }
+            )
     }
 
     /// Starts the content on show fading out, dropping one that was still doing so. What a hidden
@@ -788,7 +1200,9 @@ impl Overlay {
 
     /// Fades the outgoing content, `t` seconds into a motion.
     fn fade_outgoing(&mut self, t: f64) {
+        let sent = self.outgoing.as_mut().and_then(|content| content.rise(t));
         let alpha = match self.anim {
+            _ if sent.is_some() => sent.unwrap_or_default(),
             Anim::Exit { .. } => motion::clearing_alpha(t),
             _ => motion::leaving_alpha(t),
         };
@@ -812,6 +1226,13 @@ impl Overlay {
         CATransaction::commit();
         self.bars_hidden = false;
         self.revealed = Instant::now();
+        self.set_lead(0.0);
+    }
+
+    /// Makes room for the monitor's dot left of the bars, or takes the dot away with 0.
+    fn set_lead(&mut self, lead: f64) {
+        self.lead = lead;
+        without_actions(|| self.dot.setHidden(lead == 0.0));
     }
 
     /// Hides the bars, and leaves them at rest for the next recording.
@@ -819,12 +1240,17 @@ impl Overlay {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         self.waveform.layer.setHidden(true);
+        self.dot.setHidden(true);
         CATransaction::commit();
     }
 
     /// Fades the pill away as it is.
     fn fade_out(&mut self) {
-        if !self.panel.isVisible() || matches!(self.anim, Anim::Fade { .. } | Anim::Exit { .. }) {
+        if !self.staying() {
+            return;
+        }
+        if self.boxed.is_some() {
+            self.fold();
             return;
         }
         self.anim = Anim::Fade {
@@ -832,6 +1258,38 @@ impl Overlay {
         };
         self.start_motion_timer();
         self.sync_scroll_monitor();
+    }
+
+    /// Closes the capsule down onto the box to type in.
+    fn fold(&mut self) {
+        self.leave_glide();
+        self.retire_content();
+        self.anim = Anim::Fold {
+            start: Instant::now(),
+            from: self.body.get().height,
+        };
+        self.motion_tick();
+        self.start_motion_timer();
+        self.sync_scroll_monitor();
+        self.sync_mouse();
+    }
+
+    /// Draws a dash that fades out where it was in a capsule `width` wide.
+    fn draw_dash(&mut self, t: f64, width: f64) {
+        let Some(offset) = self.dash else {
+            return;
+        };
+        let alpha = motion::leaving_alpha(t);
+        self.line.place(
+            width / 2.0 + offset,
+            HEIGHT / 2.0,
+            motion::LINE_WIDTH,
+            motion::LINE_HEIGHT,
+            alpha,
+        );
+        if alpha <= 0.0 {
+            self.dash = None;
+        }
     }
 
     /// One frame of whatever the pill is animating. Redraws from the clock, so a late frame
@@ -845,29 +1303,67 @@ impl Overlay {
         if let Some(start) = changed {
             self.fade_outgoing(start.elapsed().as_secs_f64());
         }
-        let mut moving = false;
+        let mut moving = self.foot.moving() || self.span.moving() || place::moving();
+        if self.boxed.is_none() && !self.span.moving() && self.span.end() > 0.0 {
+            // Without the box the capsule goes on to its own width.
+            let width = self.body.get().width;
+            if self.span.end() > width {
+                self.span.go(width, motion::MORPH);
+                moving = true;
+            } else {
+                self.span = Track::at(0.0);
+            }
+        }
         for content in self.content.iter_mut().chain(&mut self.outgoing) {
             moving |= content.tick();
         }
         let feeding = self.content.as_ref().is_some_and(Content::feeding);
         self.feed.show(feeding);
+        let queueing = self.content.as_ref().is_some_and(Content::queueing);
+        self.queued.go(f64::from(u8::from(queueing)), motion::MERGE);
+        moving |= self.queued.moving();
         moving |= self.draw_feed();
         match self.anim {
-            Anim::Still if moving => {}
-            Anim::Still => self.stop_motion_timer(),
+            Anim::Still => {
+                let size = self.body.get();
+                self.place(size.width, size.height);
+                if !moving {
+                    self.stop_motion_timer();
+                }
+            }
+            Anim::Fold { start, from } => {
+                let t = start.elapsed().as_secs_f64();
+                let width = self.body.get().width;
+                self.place(width, motion::morph(t, from, 0.0));
+                if !self.waveform.layer.isHidden() {
+                    self.waveform.frame(
+                        width.min(self.waveform.reach()),
+                        motion::leaving_alpha(t),
+                        false,
+                    );
+                }
+                self.draw_dash(t, width);
+                if t >= motion::MORPH {
+                    self.finish_exit();
+                }
+            }
             Anim::Enter { start, from, to } => {
                 let t = start.elapsed().as_secs_f64();
                 let width = snap(motion::enter_width(t, from.width, to));
                 self.place(width, motion::enter_height_from(t, from.height));
+                let reveal = motion::enter_reveal(self.revealed.elapsed().as_secs_f64());
                 self.waveform.frame(
-                    width.min(self.waveform.reach()),
-                    motion::enter_reveal(self.revealed.elapsed().as_secs_f64()),
+                    (width - self.lead).max(0.0).min(self.waveform.reach()),
+                    reveal,
                     true,
                 );
-                self.waveform.centre_on(width / 2.0);
+                self.waveform.centre_on((width + self.lead) / 2.0);
+                motion::set_alpha(&self.dot, reveal);
                 if t >= motion::ENTER {
                     self.anim = Anim::Still;
-                    self.stop_motion_timer();
+                    if !moving {
+                        self.stop_motion_timer();
+                    }
                 }
             }
             Anim::Morph { start, from } => {
@@ -876,7 +1372,7 @@ impl Overlay {
                     self.anim = Anim::Still;
                     return;
                 };
-                let to = content.size;
+                let to = self.target(content);
                 let alpha = content.view.alphaValue();
                 if alpha < 1.0 {
                     content
@@ -903,25 +1399,18 @@ impl Overlay {
                         alpha
                     };
                     self.waveform
-                        .frame(width.min(self.waveform.reach()), alpha, listening);
-                    self.waveform.centre_on(width / 2.0);
+                        .frame(
+                            (width - self.lead).max(0.0).min(self.waveform.reach()),
+                            alpha,
+                            listening,
+                        );
+                    self.waveform.centre_on((width + self.lead) / 2.0);
+                    motion::set_alpha(&self.dot, alpha);
                     if !listening && alpha <= 0.0 {
                         self.hide_waveform();
                     }
                 }
-                if let Some(offset) = self.dash {
-                    let alpha = motion::leaving_alpha(t);
-                    self.line.place(
-                        width / 2.0 + offset,
-                        HEIGHT / 2.0,
-                        motion::LINE_WIDTH,
-                        motion::LINE_HEIGHT,
-                        alpha,
-                    );
-                    if alpha <= 0.0 {
-                        self.dash = None;
-                    }
-                }
+                self.draw_dash(t, width);
                 if t >= motion::MORPH {
                     self.anim = Anim::Still;
                     if !moving {
@@ -932,6 +1421,8 @@ impl Overlay {
             Anim::Fade { start } => {
                 let t = start.elapsed().as_secs_f64();
                 let alpha = motion::leaving_alpha(t);
+                let size = self.body.get();
+                self.place(size.width, size.height);
                 motion::set_alpha(&self.glass, alpha);
                 motion::set_alpha(&self.tint_layer, alpha);
                 if alpha <= 0.0 {
@@ -947,7 +1438,7 @@ impl Overlay {
                 let t = start.elapsed().as_secs_f64();
                 let width = snap(motion::processing_width(t, from));
                 let size = match &self.content {
-                    Some(content) if card => content.size,
+                    Some(content) if card => self.target(content),
                     _ => NSSize::new(width, HEIGHT),
                 };
                 let size = match self.resize {
@@ -1030,21 +1521,37 @@ impl Overlay {
         self.draw_feed();
     }
 
-    /// Draws the director's rows in the capsule as it is now. Returns whether they still move.
+    /// Draws the director's rows, and the messages that wait below them, in the capsule as it is
+    /// now. Returns whether the rows still move.
     fn draw_feed(&mut self) -> bool {
-        let size = self.panel.frame().size;
-        let open = (size.height - HEIGHT) / feed::HEIGHT;
-        self.feed.tick(size.width, motion::row_reveal(open))
+        let (width, foot) = (self.surface_width(), self.foot.now());
+        let open = self.body.get().height - HEIGHT;
+        let feeding = self.content.as_ref().is_some_and(Content::feeding);
+        let below = if feeding { open - feed::HEIGHT } else { open };
+        let room = self.queue.room();
+        self.queue.place(
+            width,
+            foot + (below - room).min(0.0),
+            queue::reveal(below, room) * self.queued.now(),
+        );
+        without_actions(|| {
+            self.rows
+                .setPosition(NSPoint::new(0.0, foot + below.clamp(0.0, room)));
+        });
+        self.feed
+            .tick(width, motion::row_reveal(open / feed::HEIGHT))
     }
 
     /// Begins the exit from the contracted capsule, with the dash where its glide left it.
     fn start_exit(&mut self, now: Instant) {
-        if reduce_motion() {
+        if self.boxed.is_some() || reduce_motion() {
             self.fade_out();
             return;
         }
         let label = !matches!(self.anim, Anim::Process { .. });
-        let size = self.panel.frame().size;
+        // The whole surface gathers, with what a box just gone has left of its width.
+        let size = NSSize::new(self.surface_width(), self.body.get().height);
+        self.span = Track::at(0.0);
         self.retire_content();
         let (offset, from) = match self.anim {
             Anim::Process { start, from, .. } => {
@@ -1069,6 +1576,7 @@ impl Overlay {
         self.motion_tick();
         self.start_motion_timer();
         self.sync_scroll_monitor();
+        self.sync_mouse();
     }
 
     /// Hides the pill at the end of the exit and leaves everything ready for the next status.
@@ -1076,14 +1584,30 @@ impl Overlay {
         self.panel.orderOut(None);
         self.stop_motion_timer();
         self.anim = Anim::Still;
+        self.dash = None;
         self.drop_content();
         self.restore_capsule();
+        self.hide_waveform();
         self.waveform.clear(motion::FULL);
         self.place(motion::FULL, HEIGHT);
         self.sync_scroll_monitor();
     }
 
     /// Hides the message shown as number `shown`, if it is still up.
+    pub fn mtm(&self) -> MainThreadMarker {
+        self.panel.mtm()
+    }
+
+    /// Whether what is on show is the live monitor's.
+    pub fn monitoring(&self) -> bool {
+        self.staying() && self.content.as_ref().map_or(self.watching, |c| c.monitor)
+    }
+
+    /// Whether message number `shown` is still the one on show.
+    pub fn shows(&self, shown: u64) -> bool {
+        self.shown == shown
+    }
+
     pub fn expire(&mut self, shown: u64) {
         if self.shown == shown {
             self.fade_out();
@@ -1125,7 +1649,9 @@ impl Overlay {
         let look = Look {
             pointer: (at.x, at.y),
             on_card: (frame.origin.x..frame.origin.x + frame.size.width).contains(&at.x)
-                && (frame.origin.y..frame.origin.y + frame.size.height).contains(&at.y),
+                && (frame.origin.y..frame.origin.y + frame.size.height).contains(&at.y)
+                // A box open below the card is as good as a pointer on it.
+                || self.boxed.is_some(),
             scroll: self.content.as_ref().map_or(0.0, Content::scrolled),
         };
         let due = quiet.look(look, Instant::now());
@@ -1152,18 +1678,25 @@ impl Overlay {
         }
     }
 
-    /// Adds the microphone's level to the waveform.
+    /// Adds the microphone's level, auto-gained for the bars, to the waveform.
     pub fn tick(&mut self) {
-        self.waveform.push(audio::level());
+        self.waveform.push(if self.watching {
+            audio::monitor_height()
+        } else {
+            audio::metered_height()
+        });
     }
 
     fn start_timer(&mut self) {
         let tick = self.hooks.tick;
         let block = RcBlock::new(move |_: NonNull<NSTimer>| tick());
-        // SAFETY: scheduled on the main run loop, so the block runs on the main thread.
-        self.timer = Some(unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(TICK, true, &block)
-        });
+        // SAFETY: called on the main thread, where the run loop and its block live.
+        unsafe {
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(TICK, true, &block);
+            // The common modes, so the bars keep moving while a menu is held open.
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            self.timer = Some(timer);
+        }
     }
 
     fn start_motion_timer(&mut self) {
@@ -1199,26 +1732,35 @@ impl Overlay {
         self.line.reset();
     }
 
-    /// Sizes and places the capsule, centred near the bottom of the main screen, and keeps what
-    /// it holds in its middle.
+    /// Sizes the capsule and puts it in its place on the main screen, the one with the keyboard
+    /// focus, with room for the box below it. What it holds keeps to its middle.
     fn place(&self, width: f64, height: f64) {
-        let mut frame = NSRect::new(NSPoint::ZERO, NSSize::new(snap(width), height.round()));
-        self.centre(&mut frame);
+        let body = NSSize::new(snap(width), height.round());
+        self.body.set(body);
+        let foot = self.foot.now().round();
+        let wide = self.surface_width();
+        let size = NSSize::new(wide, (body.height + foot + place::crown()).max(1.0));
+        let frame = match NSScreen::mainScreen(self.panel.mtm()) {
+            Some(screen) => place::frame(screen.visibleFrame(), size),
+            None => NSRect::new(self.panel.frame().origin, size),
+        };
         self.panel.setFrame_display(frame, true);
+        without_actions(|| {
+            self.stage
+                .setPosition(NSPoint::new((wide - body.width) / 2.0, foot));
+        });
         for content in self.content.iter().chain(&self.outgoing) {
-            content.centre(frame.size);
+            content.centre(NSSize::new(wide, body.height), foot);
         }
     }
+}
 
-    /// Centres `frame` horizontally near the bottom of the main screen. The main screen is the
-    /// one with the keyboard focus.
-    fn centre(&self, frame: &mut NSRect) {
-        if let Some(screen) = NSScreen::mainScreen(self.panel.mtm()) {
-            let area = screen.visibleFrame();
-            let x = area.origin.x + (area.size.width - frame.size.width) / 2.0;
-            frame.origin = NSPoint::new(x.round(), area.origin.y + BOTTOM);
-        }
-    }
+/// Changes layers at once, without Core Animation's own easing.
+fn without_actions(change: impl FnOnce()) {
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    change();
+    CATransaction::commit();
 }
 
 /// A clear panel at `frame` that floats over every app and takes no focus, filled by dark glass
@@ -1231,7 +1773,14 @@ pub(crate) fn glass_panel(
     Retained<NSVisualEffectView>,
     Retained<NSView>,
 ) {
-    let radius = frame.size.height / 2.0;
+    let panel = clear_panel(frame, 0, mtm);
+    let (glass, tint) = glass(frame, mtm);
+    panel.setContentView(Some(&glass));
+    (panel, glass, tint)
+}
+
+/// A clear panel at `frame` that floats `above` levels over the capsule and holds nothing yet.
+pub(crate) fn clear_panel(frame: NSRect, above: isize, mtm: MainThreadMarker) -> Retained<NSPanel> {
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
         frame,
@@ -1239,14 +1788,43 @@ pub(crate) fn glass_panel(
         NSBackingStoreType::Buffered,
         false,
     );
+    float(&panel, above);
+    panel
+}
+
+/// Huss's panels are left out of screen shares and recordings.
+static PRIVATE: AtomicBool = AtomicBool::new(false);
+
+fn sharing() -> NSWindowSharingType {
+    if PRIVATE.load(Ordering::Relaxed) {
+        NSWindowSharingType::None
+    } else {
+        NSWindowSharingType::ReadOnly
+    }
+}
+
+/// Leaves everything that belongs to the capsule out of screen shares, or lets it in again.
+pub fn set_private(private: bool, mtm: MainThreadMarker) {
+    PRIVATE.store(private, Ordering::Relaxed);
+    for window in NSApplication::sharedApplication(mtm).windows() {
+        // Not the menu-bar item, which is the system's.
+        if window.isKindOfClass(NSPanel::class()) {
+            window.setSharingType(sharing());
+        }
+    }
+}
+
+/// Makes a borderless `panel` float over every app, `above` levels over the capsule.
+pub(crate) fn float(panel: &NSPanel, above: isize) {
     unsafe { panel.setReleasedWhenClosed(false) };
-    panel.setLevel(NSStatusWindowLevel);
+    panel.setLevel(NSStatusWindowLevel + above);
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     // The shadow would draw a hard line around the pill.
     panel.setHasShadow(false);
     panel.setIgnoresMouseEvents(true);
     panel.setHidesOnDeactivate(false);
+    panel.setSharingType(sharing());
     panel.setAppearance(
         NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
     );
@@ -1256,21 +1834,30 @@ pub(crate) fn glass_panel(
             | NSWindowCollectionBehavior::Stationary
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
-    // The panel stretches its content view, and the glass its tint.
+}
+
+/// The capsule's dark glass at `frame`, with round ends and its outline: the glass, and the tint
+/// to draw in. The glass stretches its tint.
+pub(crate) fn glass(
+    frame: NSRect,
+    mtm: MainThreadMarker,
+) -> (Retained<NSVisualEffectView>, Retained<NSView>) {
     let glass = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
     glass.setMaterial(NSVisualEffectMaterial::HUDWindow);
     glass.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     glass.setState(NSVisualEffectState::Active);
-    round(&glass, radius, &NSColor::clearColor());
-    panel.setContentView(Some(&glass));
+    round(&glass, RADIUS, &NSColor::clearColor());
     let tint = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    tint.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
-    round(&tint, radius, &NSColor::colorWithWhite_alpha(0.0, 0.62));
+    tint.setAutoresizingMask(stretch());
+    round(&tint, RADIUS, &NSColor::colorWithWhite_alpha(0.0, 0.62));
     outline(&tint);
     glass.addSubview(&tint);
-    (panel, glass, tint)
+    (glass, tint)
+}
+
+/// Keeps a view as large as the one it is in.
+pub(crate) fn stretch() -> NSAutoresizingMaskOptions {
+    NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable
 }
 
 /// The pill around content of `width` with `padding` on each side, at the origin.
@@ -1309,7 +1896,7 @@ fn holds(frame: NSRect, at: (f64, f64)) -> bool {
 }
 
 /// Gives `view` a filled background with round ends.
-fn round(view: &NSView, radius: f64, color: &NSColor) {
+pub(crate) fn round(view: &NSView, radius: f64, color: &NSColor) {
     view.setWantsLayer(true);
     if let Some(layer) = view.layer() {
         layer.setCornerRadius(radius);
@@ -1388,7 +1975,7 @@ mod tests {
     fn the_waveform_capsule_is_as_wide_as_before() {
         let frame = pill_frame(waveform::WIDTH, WAVE_PADDING);
         // The old layout: 31 bars over 122 px in a pill with 22 px on each side.
-        let old_width = 30.0 * 4.0 + 2.0 + 2.0 * PADDING;
+        let old_width = 30.0 * 4.0 + 2.0 + 2.0 * 22.0;
         assert_eq!(frame.size.width, old_width);
         assert_eq!(frame.size.height, HEIGHT);
         // A message keeps its padding.

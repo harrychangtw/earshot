@@ -1,9 +1,9 @@
 [package]
-name = "earshot"
-version = "0.1.0"
+name = "huss"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Local system-wide dictation for macOS"
+description = "Local dictation and a voice director for macOS"
 license = "MIT"
 publish = false
 

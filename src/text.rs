@@ -5,10 +5,18 @@ const BLANK: &str = "[BLANK_AUDIO]";
 
 /// Cleans a transcript for insertion: one line, no control characters (so a paste can never press
 /// Enter or send an escape sequence), `replacements` applied, and a space at the end so the
-/// next dictation does not run into it. `None` when nothing was said.
-pub fn finish(raw: &str, replacements: &[(String, String)]) -> Option<String> {
+/// next dictation does not run into it. `None` when nothing was said, or when the model only
+/// echoed the glossary `prompt` it was given.
+pub fn finish(
+    raw: &str,
+    replacements: &[(String, String)],
+    prompt: Option<&str>,
+) -> Option<String> {
     let line = one_line(&raw.replace(BLANK, " "));
-    if !line.chars().any(char::is_alphanumeric) || is_annotation(&line) {
+    if !line.chars().any(char::is_alphanumeric)
+        || is_annotation(&line)
+        || is_glossary_echo(&line, prompt)
+    {
         return None;
     }
     let mut text = line;
@@ -17,6 +25,37 @@ pub fn finish(raw: &str, replacements: &[(String, String)]) -> Option<String> {
     }
     // Again, because a replacement can hold anything.
     Some(one_line(&text) + " ")
+}
+
+/// Whether `raw` is the glossary `prompt` the model was given, or a long run of it, rather than
+/// words someone said: on near-silence the model sometimes returns its own prompt. A sentence that
+/// only names a few glossary words has other words in it and is kept.
+pub fn is_glossary_echo(raw: &str, prompt: Option<&str>) -> bool {
+    let Some(prompt) = prompt else {
+        return false;
+    };
+    let prompt = words(prompt);
+    let said = words(raw);
+    if said.is_empty() || prompt.is_empty() {
+        return false;
+    }
+    let heading = said.first().is_some_and(|word| word == "glossary");
+    let from_prompt = said.iter().filter(|word| prompt.contains(word)).count();
+    if from_prompt != said.len() {
+        return false;
+    }
+    heading && said.len() > 1 || said.iter().filter(|word| *word != "glossary").count() >= ECHO_RUN
+}
+
+/// How many glossary words in a row, without the heading, are a run of the prompt and not speech.
+const ECHO_RUN: usize = 4;
+
+/// The lowercase alphanumeric words of `text`.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// `text` without unsafe characters, its words one space apart.
@@ -71,7 +110,7 @@ mod tests {
     use super::*;
 
     fn plain(raw: &str) -> Option<String> {
-        finish(raw, &[])
+        finish(raw, &[], None)
     }
 
     #[test]
@@ -111,7 +150,7 @@ mod tests {
             ("t mux".into(), "tmux".into()),
         ];
         assert_eq!(
-            finish("Ghosty, T Mux and ghostyard; é ghosty", &pairs).unwrap(),
+            finish("Ghosty, T Mux and ghostyard; é ghosty", &pairs, None).unwrap(),
             "Ghostty, tmux and ghostyard; é Ghostty "
         );
     }
@@ -119,7 +158,10 @@ mod tests {
     #[test]
     fn a_replacement_cannot_press_enter() {
         let pairs = [("new line".into(), "\r\n".into())];
-        assert_eq!(finish("git push new line", &pairs).unwrap(), "git push ");
+        assert_eq!(
+            finish("git push new line", &pairs, None).unwrap(),
+            "git push "
+        );
     }
 
     #[test]
@@ -128,6 +170,56 @@ mod tests {
             ("tree".into(), "tree tree".into()),
             (String::new(), "x".into()),
         ];
-        assert_eq!(finish("tree", &pairs).unwrap(), "tree tree ");
+        assert_eq!(finish("tree", &pairs, None).unwrap(), "tree tree ");
+    }
+
+    #[test]
+    fn the_glossary_prompt_or_a_long_run_of_it_is_not_a_transcript() {
+        let prompt = Some(
+            "Glossary: claude-roost, deepseek-v4.1-flash, GLM 5.4, Pageboy, cue, tmux, Ghostty.",
+        );
+        for raw in [
+            "Glossary: claude-roost, deepseek-v4.1-flash, GLM 5.4, Pageboy, cue, tmux, Ghostty.",
+            "glossary claude roost deepseek v4 1 flash glm 5 4 pageboy cue tmux ghostty",
+            "Glossary: claude-roost, deepseek-v4.1-flash, GLM 5.4, Pageboy, cue, tmux, Ghostty. \
+             Glossary: claude-roost, deepseek-v4.1-flash, GLM 5.4, Pageboy, cue, tmux, Ghostty.",
+            "claude-roost, deepseek-v4.1-flash, GLM 5.4, Pageboy, cue, tmux, Ghostty, tmux, Ghostty",
+            "Glossary: claude-roost, deepseek-v4.1-flash",
+        ] {
+            assert!(is_glossary_echo(raw, prompt), "{raw:?}");
+            assert_eq!(finish(raw, &[], prompt), None, "{raw:?}");
+        }
+        // Without a glossary there is nothing to echo, and a line with other words is speech.
+        assert!(!is_glossary_echo("Glossary: Safari.", None));
+        assert_eq!(
+            finish("Glossary: Safari.", &[], None).unwrap(),
+            "Glossary: Safari. "
+        );
+        assert!(!is_glossary_echo("Glossary: Safari.", prompt));
+        let small = Some("Glossary: tmux, Ghostty.");
+        assert!(is_glossary_echo("Glossary: tmux, Ghostty.", small));
+        assert!(is_glossary_echo("tmux, Ghostty, tmux, Ghostty", small));
+    }
+
+    #[test]
+    fn a_sentence_naming_a_few_glossary_words_is_kept() {
+        let prompt = Some(
+            "Glossary: claude-roost, deepseek-v4.1-flash, GLM 5.4, Pageboy, cue, tmux, Ghostty.",
+        );
+        for said in [
+            "Open tmux and Ghostty.",
+            "Run claude-roost on deepseek-v4.1-flash in tmux, then open Pageboy.",
+            "tmux",
+            "tmux and Ghostty",
+            "Glossary of terms",
+            "Tell me about the glossary",
+        ] {
+            assert!(!is_glossary_echo(said, prompt), "{said:?}");
+            assert!(finish(said, &[], prompt).is_some(), "{said:?}");
+        }
+        let small = Some("Glossary: tmux, Ghostty.");
+        assert!(!is_glossary_echo("Open tmux, then Ghostty.", small));
+        assert!(!is_glossary_echo("tmux", small));
+        assert!(!is_glossary_echo("tmux Ghostty", small));
     }
 }

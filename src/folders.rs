@@ -286,7 +286,7 @@ mod tests {
     impl Temp {
         fn new() -> Temp {
             let path = std::env::temp_dir().join(format!(
-                "earshot-folders-{}-{}",
+                "huss-folders-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::SeqCst)
             ));

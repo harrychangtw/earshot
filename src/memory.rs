@@ -1,6 +1,6 @@
 //! What the director knows about the user from one session to the next: facts they asked it to
 //! keep, and the apps, sites, projects and scripts their voice commands use most. One small file
-//! on this Mac, which only commands given through Earshot write to.
+//! on this Mac, which only commands given through Huss write to.
 
 use crate::ask::clip;
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,7 @@ impl Memory {
     pub fn load(path: PathBuf) -> Memory {
         let contents = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                eprintln!("earshot: memory not read, starting a new one: {e}");
+                eprintln!("huss: memory not read, starting a new one: {e}");
                 let _ = std::fs::rename(&path, path.with_extension("json.bad"));
                 Contents::default()
             }),
@@ -89,7 +89,7 @@ impl Memory {
     pub fn used(&mut self, name: &str) {
         self.used_at(name, seconds());
         if let Err(e) = self.save() {
-            eprintln!("earshot: {e}");
+            eprintln!("huss: {e}");
         }
     }
 
@@ -174,7 +174,7 @@ mod tests {
     use super::*;
 
     fn memory(name: &str) -> Memory {
-        let file = format!("earshot-memory-{name}-{}.json", std::process::id());
+        let file = format!("huss-memory-{name}-{}.json", std::process::id());
         let path = std::env::temp_dir().join(file);
         let _ = std::fs::remove_file(&path);
         Memory::load(path)
@@ -184,14 +184,14 @@ mod tests {
     fn notes_last_and_are_forgotten_word_for_word() {
         let mut m = memory("notes");
         assert!(m.prompt().contains("(none yet)"));
-        m.remember(" Flock is \n https://flock.cerulean.work ")
+        m.remember(" Flock is \n https://flock.example.com ")
             .unwrap();
-        m.remember("flock is https://flock.cerulean.work").unwrap();
+        m.remember("flock is https://flock.example.com").unwrap();
         assert!(m.remember("  ").is_err());
         let mut m = Memory::load(m.path);
-        assert_eq!(m.contents.notes, ["flock is https://flock.cerulean.work"]);
+        assert_eq!(m.contents.notes, ["flock is https://flock.example.com"]);
         assert!(m.forget("flock").is_err());
-        m.forget("Flock is https://flock.cerulean.work").unwrap();
+        m.forget("Flock is https://flock.example.com").unwrap();
         assert!(m.contents.notes.is_empty());
         let _ = std::fs::remove_file(&m.path);
     }
