@@ -440,13 +440,14 @@ fn tools_for(director: bool, operator: bool) -> Value {
         },
         {
             "name": "start_claude_session",
-            "description": "Start Claude in one of the listed project folders. This is the default way to get real work done: for a task that splits into independent subtasks, start one session per subtask and make all the calls together in the same reply so they run in parallel. By default it opens an interactive session in a tmux window the user can watch and steer, with `prompt` as its first message. Use mode \"oneshot\" for background work that needs no steering or when the user asks for a one-shot run: it closes when the task finishes. Returns the session's id, for read_session and message_session. Huss watches every session started this way and wakes you with a notice when it finishes, fails or needs the user; the user gets a report then too.",
+            "description": "Start Claude in one of the listed project folders. This is the default way to get real work done: for a task that splits into independent subtasks, start one session per subtask and make all the calls together in the same reply so they run in parallel. By default it opens an interactive session in a tmux window the user can watch and steer, with `prompt` as its first message. Use mode \"oneshot\" for background work that needs no steering or when the user asks for a one-shot run: it closes when the task finishes. On Claude Roost you can pass `model` to choose the model, such as \"kimi-k3.1-pro\" for web-heavy tasks. Returns the session's id, for read_session and message_session. Huss watches every session started this way and wakes you with a notice when it finishes, fails or needs the user; the user gets a report then too.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string", "description": "A folder name or path from the project list." },
                     "prompt": { "type": "string", "description": "The task, as a clear instruction. Required for mode \"oneshot\"; omit only when the user asks for an empty interactive session." },
-                    "mode": { "type": "string", "enum": ["session", "oneshot"], "description": "\"session\" (the default) opens an interactive Claude session; \"oneshot\" runs the task out of sight and closes when it finishes." }
+                    "mode": { "type": "string", "enum": ["session", "oneshot"], "description": "\"session\" (the default) opens an interactive Claude session; \"oneshot\" runs the task out of sight and closes when it finishes." },
+                    "model": { "type": "string", "description": "Optional Claude model id for this session, replacing any --model in the configured command. On Claude Roost, \"kimi-k3.1-pro\" (or its -low, -high and -max variants) is available and is notably stronger at web work: use it for web research, scraping or browser-heavy tasks. Leave out for the default; otherwise pass a Roost model id only when the user names one." }
                 },
                 "required": ["folder"]
             }
@@ -547,7 +548,21 @@ mod tests {
         assert!(description.contains("one session per subtask"));
         assert!(description.contains("same reply"));
         assert!(description.contains("Huss watches every session"));
+        assert!(description.contains("kimi-k3.1-pro"));
         assert!(!description.contains("Use only when the user clearly asks"));
+        let model = definition["inputSchema"]["properties"]["model"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(model.contains("kimi-k3.1-pro"));
+        assert!(model.contains("notably stronger at web work"));
+        assert!(model.contains("Leave out for the default"));
+        let required: Vec<&str> = definition["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, ["folder"]);
     }
 
     #[test]

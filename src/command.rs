@@ -76,6 +76,14 @@ ones. DeepSeek models and glm-5.4-low on Roost take images; for anything visual 
 page, a chart), take a screenshot (Pageboy look, screencapture -x, or render to a PNG) and open \
 it with the Read tool to check how it actually looks instead of guessing from the code.\n";
 
+/// Told to the director when it runs on Claude Roost, where Kimi K3.1 Pro is callable for new
+/// sessions. Goes in the Claude sessions section of its prompt.
+const KIMI_MODEL_PROMPT: &str = "- On Roost, start_claude_session also takes model: \
+kimi-k3.1-pro (and its -low, -high and -max variants) is callable there and is notably stronger \
+at web work, so pass model \"kimi-k3.1-pro\" for web-heavy tasks such as web research, scraping \
+or browser work; leave model out for other work, and pass another Roost model only when the user \
+names it.\n";
+
 /// Extra instructions for the director when Pageboy's Chrome tools are configured.
 const CHROME_PROMPT: &str = "- You can drive Chrome and read web pages with Pageboy's tools \
 (mcp__pageboy__*: open, menu, act, read, look, motion, tabs, js, download, fetch, upload, search, \
@@ -186,6 +194,8 @@ pub enum Action {
         name: String,
         prompt: Option<String>,
         mode: ClaudeMode,
+        /// A Claude model to run the session on; `None` uses what `claude_command` sets.
+        model: Option<String>,
     },
     Search {
         query: String,
@@ -605,6 +615,7 @@ fn director_prompt(
         (false, true) => screen.push_str(CUE_SAFETY_PROMPT),
         (false, false) => {}
     }
+    let models = if roost { KIMI_MODEL_PROMPT } else { "" };
     let roost = if roost {
         format!("{ROOST_DIRECTOR_PROMPT}\n")
     } else {
@@ -660,6 +671,7 @@ fn director_prompt(
          and what you found out; a prompt must not start with '-'. Leave mode out unless the work \
          needs no steering or the user asks for a background run: mode \"oneshot\" then runs out \
          of sight and closes when done.\n\
+         {models}\
          - When you have launched the sessions, end your turn and tell the user briefly what was \
          started, in which project and with which ids. Do not wait or poll, or start another \
          Claude to watch it: Huss watches every session you start and sends this session a \
@@ -700,6 +712,7 @@ fn director_prompt(
         index.prompt().replace('<', "‹").replace('>', "›"),
         scripts.prompt().replace('<', "‹").replace('>', "›"),
         screen = screen,
+        models = models,
         roost = roost,
     )
 }
@@ -879,6 +892,7 @@ impl System {
         name: &str,
         prompt: Option<&str>,
         mode: ClaudeMode,
+        model: Option<&str>,
     ) -> Result<String, String> {
         let Some(program) = self.claude_command.first() else {
             return Err("could not start Claude: no command is configured".into());
@@ -900,6 +914,7 @@ impl System {
             &self.claude_command[0],
             &self.claude_command[1..],
             mode,
+            model,
             Some((self.mcp_config.as_path(), &settings)),
         );
         let tmux = self.claude_launcher == Launcher::Tmux;
@@ -976,9 +991,10 @@ impl Launch for System {
                 name,
                 prompt,
                 mode,
+                model,
             } => {
                 return self
-                    .start_claude(folder, name, prompt.as_deref(), *mode)
+                    .start_claude(folder, name, prompt.as_deref(), *mode, model.as_deref())
                     .map(Some);
             }
             Action::Search { query } => {
@@ -1352,9 +1368,10 @@ fn claude_launch_args(
     program: &str,
     configured: &[String],
     mode: ClaudeMode,
+    model: Option<&str>,
     bridge: Option<(&Path, &Path)>,
 ) -> Vec<String> {
-    let mut args = configured.to_vec();
+    let mut args = with_model(configured, model);
     if let Some((mcp, settings)) = bridge {
         let prompt = if is_roost(program) {
             format!("{CHILD_ASK_PROMPT} {ROOST_PROMPT}")
@@ -1377,6 +1394,27 @@ fn claude_launch_args(
     if mode == ClaudeMode::OneShot {
         args.extend(["--permission-mode".into(), "auto".into(), "-p".into()]);
     }
+    args
+}
+
+/// The configured arguments with any `--model` replaced by `model` when a session asks for one,
+/// so choosing a model keeps the rest of the configured command and only changes the model.
+fn with_model(configured: &[String], model: Option<&str>) -> Vec<String> {
+    let Some(model) = model else {
+        return configured.to_vec();
+    };
+    let mut args = Vec::with_capacity(configured.len() + 2);
+    let mut skip = false;
+    for arg in configured {
+        if skip {
+            skip = false;
+        } else if arg == "--model" {
+            skip = true;
+        } else if !arg.starts_with("--model=") {
+            args.push(arg.clone());
+        }
+    }
+    args.extend(["--model".to_owned(), model.to_owned()]);
     args
 }
 
@@ -1574,11 +1612,16 @@ fn action(
             if mode == ClaudeMode::OneShot && prompt.is_none() {
                 return Err(PlanError::BadArguments);
             }
+            let model = optional(args, "model")?;
+            if model.as_deref().is_some_and(|model| !valid_model(model)) {
+                return Err(PlanError::BadArguments);
+            }
             Ok(Action::StartClaude {
                 folder: folder.path.clone(),
                 name: folder.name.clone(),
                 prompt,
                 mode,
+                model,
             })
         }
         "search_ai_mode" => Ok(Action::Search {
@@ -1683,6 +1726,16 @@ fn valid_url(url: &str) -> bool {
         .unwrap_or_default();
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     !host.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// A model id the Claude CLI can take as `--model`: one short token, never a flag of its own.
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 100
+        && !model.starts_with('-')
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
 }
 
 fn valid_app(app: &str) -> bool {
@@ -1837,6 +1890,7 @@ mod tests {
                 name: "repo-a".into(),
                 prompt: Some("fix the parser".into()),
                 mode: ClaudeMode::Session,
+                model: None,
             }
         );
         assert_eq!(
@@ -1993,6 +2047,7 @@ mod tests {
                 name: "repo-a".into(),
                 prompt: Some("fix it".into()),
                 mode: ClaudeMode::OneShot,
+                model: None,
             }
         );
         assert!(matches!(
@@ -2002,6 +2057,41 @@ mod tests {
                 ..
             }
         ));
+        // A session may pick its model, such as Kimi K3.1 Pro for web work.
+        assert_eq!(
+            action(r#"{"folder":"repo-a","prompt":"research it","model":" kimi-k3.1-pro "}"#)
+                .unwrap(),
+            Action::StartClaude {
+                folder: PathBuf::from("/tmp/repo-a"),
+                name: "repo-a".into(),
+                prompt: Some("research it".into()),
+                mode: ClaudeMode::Session,
+                model: Some("kimi-k3.1-pro".into()),
+            }
+        );
+        assert!(matches!(
+            action(r#"{"folder":"repo-a","model":"kimi-k3.1-pro-high"}"#).unwrap(),
+            Action::StartClaude {
+                model: Some(model),
+                ..
+            } if model == "kimi-k3.1-pro-high"
+        ));
+        assert!(matches!(
+            action(r#"{"folder":"repo-a","model":"  "}"#).unwrap(),
+            Action::StartClaude { model: None, .. }
+        ));
+        for bad in ["--dangerously-skip-permissions", "kimi k3.1", "a\nb", "-x"] {
+            let arguments = serde_json::json!({ "folder": "repo-a", "model": bad });
+            assert_eq!(
+                plan_action("start_claude_session", &arguments, &index(), &scripts()),
+                Err(PlanError::BadArguments),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            action(r#"{"folder":"repo-a","model":7}"#),
+            Err(PlanError::BadArguments)
+        );
         // A one-shot task needs something to do, and the mode must be one of the two.
         assert_eq!(
             action(r#"{"folder":"repo-a","mode":"oneshot"}"#),
@@ -2017,11 +2107,11 @@ mod tests {
     fn claude_children_get_the_ask_bridge() {
         let configured = vec!["--model".to_owned(), "glm-5.4".to_owned()];
         assert_eq!(
-            claude_launch_args("claude", &configured, ClaudeMode::Session, None),
+            claude_launch_args("claude", &configured, ClaudeMode::Session, None, None),
             ["--model", "glm-5.4"]
         );
         assert_eq!(
-            claude_launch_args("claude", &configured, ClaudeMode::OneShot, None),
+            claude_launch_args("claude", &configured, ClaudeMode::OneShot, None, None),
             ["--model", "glm-5.4", "--permission-mode", "auto", "-p"]
         );
         let mcp = Path::new("/tmp/huss-mcp.json");
@@ -2029,6 +2119,7 @@ mod tests {
             "claude",
             &configured,
             ClaudeMode::OneShot,
+            None,
             Some((mcp, Path::new("/tmp/s.json"))),
         );
         assert_eq!(
@@ -2057,12 +2148,38 @@ mod tests {
     }
 
     #[test]
+    fn a_session_can_choose_its_model_without_losing_the_configured_one() {
+        let configured: Vec<String> =
+            ["--dangerously-skip-permissions", "--model", "glm-5.4"]
+                .map(str::to_owned)
+                .to_vec();
+        assert_eq!(
+            with_model(&configured, Some("kimi-k3.1-pro")),
+            ["--dangerously-skip-permissions", "--model", "kimi-k3.1-pro"]
+        );
+        let equals: Vec<String> = ["--model=glm-5.4", "--verbose"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(
+            with_model(&equals, Some("kimi-k3.1-pro")),
+            ["--verbose", "--model", "kimi-k3.1-pro"]
+        );
+        // Without a model the configured arguments are left alone.
+        assert_eq!(with_model(&configured, None), configured);
+        let configured = vec!["--dangerously-skip-permissions".to_owned()];
+        assert_eq!(
+            with_model(&configured, Some("kimi-k3.1-pro")),
+            ["--dangerously-skip-permissions", "--model", "kimi-k3.1-pro"]
+        );
+    }
+
+    #[test]
     fn roost_children_get_the_roost_guidance_and_others_do_not() {
         let mcp = Path::new("/tmp/huss-mcp.json");
         let bridge = Some((mcp, Path::new("/tmp/s.json")));
         let configured = vec!["--model".to_owned(), "glm-5.4".to_owned()];
         let appended = |program: &str| {
-            let args = claude_launch_args(program, &configured, ClaudeMode::Session, bridge);
+            let args = claude_launch_args(program, &configured, ClaudeMode::Session, None, bridge);
             let at = args
                 .iter()
                 .position(|a| a == "--append-system-prompt")
@@ -2260,10 +2377,14 @@ mod tests {
         assert!(roost.contains(ROOST_DIRECTOR_PROMPT.trim_end()));
         assert!(roost.contains("\n\nClaude sessions:\n"));
         assert!(roost.contains("DeepSeek models and glm-5.4-low on Roost take images"));
+        assert!(roost.contains("kimi-k3.1-pro"));
+        assert!(roost.contains("notably stronger at web work"));
+        assert!(roost.contains("start_claude_session also takes model"));
         assert!(!roost.contains("run_in_background"));
         assert!(!roost.contains("cannot see images"));
         let other = director_prompt(&index(), &scripts(), "", Tools::default(), false);
         assert!(!other.contains("Claude Roost"));
+        assert!(!other.contains("kimi-k3.1-pro"));
         assert!(!other.contains(ROOST_DIRECTOR_PROMPT.trim_end()));
     }
 
@@ -2641,6 +2762,7 @@ mod tests {
                 name: "huss".into(),
                 prompt: None,
                 mode: ClaudeMode::Session,
+                model: None,
             }),
             "Starting Claude in huss…"
         );
@@ -2650,6 +2772,7 @@ mod tests {
                 name: "huss".into(),
                 prompt: Some("fix it".into()),
                 mode: ClaudeMode::OneShot,
+                model: Some("kimi-k3.1-pro".into()),
             }),
             "Running Claude in huss…"
         );
