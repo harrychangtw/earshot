@@ -230,7 +230,11 @@ types its capital.
   1.4 or newer, a new window opens in the running Ghostty (matching Cmd+N); if Ghostty is not
   running (or does not support AppleScript), Huss launches it. Launched
   sessions also get Huss's MCP server and are encouraged to call `ask_user`, so they can ask you
-  directly while they run. When Claude asks whether it may trust the project folder, Huss answers
+  directly while they run. A session can also choose its model: `start_claude_session` takes an
+  optional `model` argument, which replaces any `--model` in `claude_command` for that session.
+  On Claude Roost, `kimi-k3.1-pro` (and its `-low`, `-high` and `-max` variants) is available,
+  and the director is told it is notably stronger at web work so it picks it for web-heavy tasks.
+  When Claude asks whether it may trust the project folder, Huss answers
   yes for the session it has just started there with the tmux launcher.
 - **Google AI Mode search:** "search AI Mode for …" opens a new tab at
   `https://www.google.com/search?udm=50&q=<query>`.
