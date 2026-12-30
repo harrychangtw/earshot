@@ -4,8 +4,9 @@
 //! Main thread only.
 
 use crate::feed;
+use crate::insert;
+use crate::monitor::{Said, View};
 use crate::motion;
-use crate::monitor::View;
 use crate::motion::Track;
 use crate::overlay::HEIGHT;
 use crate::place::{self, BOTTOM};
@@ -14,22 +15,28 @@ use crate::reply::{self, Block, Span, Style};
 use crate::session::{AskPhase, QuestionView, ReplyView};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBorderType, NSColor, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
+    NSBorderType, NSColor, NSEvent, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
     NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSLineBreakMode,
-    NSScreen, NSScrollView, NSScrollerStyle, NSTextAlignment, NSTextField, NSView,
+    NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSScreen,
+    NSScrollView, NSScrollerStyle, NSTextAlignment, NSTextField, NSTextTab, NSTextTabOptionKey,
+    NSTextView, NSUnderlineStyle, NSUnderlineStyleAttributeName, NSView, NSWorkspace,
 };
 use objc2_foundation::{
-    NSAttributedString, NSDictionary, NSMutableAttributedString, NSPoint, NSRect, NSSize, NSString,
-    ns_string,
+    NSAttributedString, NSDictionary, NSMutableAttributedString, NSNumber, NSObjectProtocol,
+    NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger, NSURL, ns_string,
 };
 use objc2_quartz_core::{
     CALayer, CAMediaTimingFunction, CATransaction, kCAMediaTimingFunctionEaseOut,
 };
+use std::time::{Duration, Instant};
 
 /// Side padding around a line of text, the same in the pill, the cards and the box to type in.
 pub const PADDING: f64 = 20.0;
+/// Where text is seen to start, from the edge: a label keeps two points free before it. The red
+/// dot, the icons and the text of the live monitor all stand on this line.
+pub const EDGE: f64 = PADDING + 2.0;
 pub const TEXT_SIZE: f64 = 13.0;
 
 /// How much taller the pill is with a second row for the user's voice, below the line of work.
@@ -44,6 +51,8 @@ pub const CARD_BOTTOM: f64 = 14.0;
 pub const ROW_PAD: f64 = 8.0;
 pub const ROW_HEIGHT: f64 = 32.0;
 pub const ROW_RADIUS: f64 = 10.0;
+/// The size of a live answer.
+const ANSWER_TEXT: f64 = 14.0;
 /// How bright the row is that is picked.
 pub const ROW_LIGHT: f64 = 0.13;
 /// Above and below an option's text: one line sits in `ROW_HEIGHT`, more lines grow the row.
@@ -54,6 +63,8 @@ pub const KEYCAP: f64 = 20.0;
 pub const KEYCAP_GAP: f64 = 10.0;
 const QUESTION_SIZE: f64 = 14.0;
 const HINT_SIZE: f64 = 11.0;
+/// The size of the line on a revisited question that shows the answer given before.
+const ANSWER_SIZE: f64 = 12.0;
 /// The tallest a question card grows; a longer question scrolls in the room left above its
 /// options, so the card never reaches the top of the screen.
 const QUESTION_MAX: f64 = 420.0;
@@ -61,8 +72,11 @@ const QUESTION_MAX: f64 = 420.0;
 const QUESTION_MARGIN: f64 = 16.0;
 /// Between the question, its options and the hint.
 const SECTION_GAP: f64 = 12.0;
-/// The least width of a live answer: the bars below it have room.
-const ANSWER: f64 = 240.0;
+/// From the top of the capsule to a live answer, below its question and without one, and from the
+/// answer to the row of the bars.
+const SAID_BELOW: f64 = 34.0;
+const SAID_TOP: f64 = 16.0;
+const SAID_FOOT: f64 = 2.0;
 /// The widest a reply card grows, and the tallest its text, before it scrolls.
 const REPLY_MAX: f64 = 560.0;
 const REPLY_HEIGHT: f64 = 420.0;
@@ -132,6 +146,18 @@ pub struct Content {
     pub monitor: bool,
     /// The live monitor's bars go on at the foot of this.
     hearing: bool,
+    /// The live monitor's answer below its question, and the one before it, fading out.
+    answer: Option<Answer>,
+    faded: Option<Retained<NSTextField>>,
+    /// When the answer last changed.
+    turned: Instant,
+}
+
+/// The text of a live answer, and how tall it is.
+struct Answer {
+    text: String,
+    field: Retained<NSTextField>,
+    height: f64,
 }
 
 impl Content {
@@ -155,6 +181,9 @@ impl Content {
             risen: None,
             monitor: false,
             hearing: false,
+            answer: None,
+            faded: None,
+            turned: Instant::now(),
         }
     }
 
@@ -197,16 +226,16 @@ impl Content {
     fn heard(shown: &View, mtm: MainThreadMarker) -> Content {
         const DOT: f64 = 7.0;
         const GAP: f64 = 8.0;
-        let text = match shown {
+        let (question, said): (Option<&String>, Option<&Said>) = match shown {
             View::Quiet(text) => {
                 let label = label(text, TEXT_SIZE, regular(), 0.7, mtm);
                 let fit = label.frame().size;
                 let width = DOT + GAP + fit.width;
                 let size = NSSize::new(place::step(width + 2.0 * PADDING), HEIGHT);
                 let view = layered(size, mtm);
-                let left = ((size.width - width) / 2.0).round();
+                let left = EDGE;
                 label.setFrameOrigin(NSPoint::new(
-                    left + DOT + GAP,
+                    left + DOT + GAP - 2.0,
                     (size.height - fit.height) / 2.0,
                 ));
                 view.addSubview(&label);
@@ -223,30 +252,123 @@ impl Content {
                 return Content::new(view, size);
             }
             View::Busy(text) => return Content::progress(text, None, mtm),
-            // The bars show this one; it is the same in words.
-            View::Listening => "Listening",
-            View::Answer(text) => text,
+            // The bars alone show this one.
+            View::Listening => (None, None),
+            View::Answering {
+                question,
+                answer: None,
+            } => (Some(question), None),
+            View::Answer(said)
+            | View::Answering {
+                answer: Some(said), ..
+            } => (said.question.as_ref(), Some(said)),
         };
-        // The bars go on below the answer: it is still listening.
-        let one = label(text, TEXT_SIZE, regular(), 1.0, mtm);
-        let natural = one.frame().size;
-        let inner = CARD - 2.0 * CARD_PAD;
-        let (field, fit, width) = if natural.width <= inner {
-            let width = place::step((natural.width + 2.0 * CARD_PAD).max(ANSWER));
-            (one, natural, width)
-        } else {
-            let field = wrapping(text, TEXT_SIZE, regular(), 1.0, inner, mtm);
-            let height = fit(&field, inner).height;
-            (field, NSSize::new(inner, height), CARD)
-        };
-        let size = NSSize::new(width, (HEIGHT + fit.height + CARD_BOTTOM).ceil());
-        let view = layered(size, mtm);
-        let left = ((width - fit.width) / 2.0).round();
-        field.setFrame(NSRect::new(NSPoint::new(left, HEIGHT), fit));
-        view.addSubview(&field);
-        let mut content = Content::new(view, size);
+        // The bars go on below: it is still listening. Everything keeps to the top edge, so the
+        // question stays where it is while the answer unfolds below it.
+        let view = layered(NSSize::new(CARD, HEIGHT), mtm);
+        view.setClipsToBounds(false);
+        let mut content = Content::new(view, NSSize::new(CARD, HEIGHT));
+        if let Some(question) = question {
+            let mut line = Progress::new("", &content.view, mtm);
+            line.widen(CARD, false);
+            put_question(&mut line, question, said.is_none(), false, mtm);
+            content.progress = Some(line);
+        }
         content.hearing = true;
+        content.raised = true;
+        content.answer = said.map(|said| content.add_answer(&said.text, mtm));
+        content.turned -= Duration::from_secs(1);
+        content.turn();
+        content.fit_talk();
         content
+    }
+
+    /// Goes on as `shown` in the same view when a question is on show, so that its answer unfolds
+    /// below it, or when the answer stays as it is. Returns whether that is so.
+    pub fn rehear(&mut self, shown: &View, mtm: MainThreadMarker) -> bool {
+        let (question, said): (Option<&String>, Option<&Said>) = match shown {
+            View::Answering {
+                question,
+                answer: None,
+            } => (Some(question), None),
+            View::Answer(said)
+            | View::Answering {
+                answer: Some(said), ..
+            } => (said.question.as_ref(), Some(said)),
+            _ => return false,
+        };
+        if !self.hearing || question.is_some() != self.progress.is_some() {
+            return false;
+        }
+        let same = self.answer.as_ref().map(|answer| &answer.text) == said.map(|said| &said.text);
+        if question.is_none() && !same {
+            return false;
+        }
+        if let (Some(line), Some(question)) = (self.progress.as_mut(), question) {
+            put_question(line, question, said.is_none(), true, mtm);
+        }
+        if !same {
+            if let Some(old) = self.faded.take() {
+                old.removeFromSuperview();
+            }
+            self.faded = self.answer.take().map(|answer| answer.field);
+            self.answer = said.map(|said| self.add_answer(&said.text, mtm));
+            self.turned = Instant::now();
+        }
+        self.fit_talk();
+        true
+    }
+
+    /// Puts the text of an answer in its place, not to be seen yet.
+    fn add_answer(&self, text: &str, mtm: MainThreadMarker) -> Answer {
+        let inner = CARD - 2.0 * CARD_PAD;
+        let field = wrapping(text, ANSWER_TEXT, regular(), 0.96, inner, mtm);
+        let height = fit(&field, inner).height;
+        let top = if self.progress.is_some() { SAID_BELOW } else { SAID_TOP };
+        field.setFrame(NSRect::new(
+            NSPoint::new(CARD_PAD, HEIGHT - top - height),
+            NSSize::new(inner, height),
+        ));
+        field.setAlphaValue(0.0);
+        self.view.addSubview(&field);
+        Answer {
+            text: text.to_owned(),
+            field,
+            height,
+        }
+    }
+
+    /// Takes the size of the question, the answer below it and the bars below that.
+    fn fit_talk(&mut self) {
+        let width = self.progress.as_ref().map_or(CARD, Progress::width);
+        let asked = self.progress.is_some();
+        let height = match &self.answer {
+            Some(answer) => {
+                let top = if asked { SAID_BELOW } else { SAID_TOP };
+                (top + answer.height + SAID_FOOT + HEIGHT).ceil()
+            }
+            None => HEIGHT + ROW,
+        };
+        self.size = NSSize::new(width, height);
+        self.view.setFrameSize(NSSize::new(width, HEIGHT));
+    }
+
+    /// Fades the answer in, and the one before it out. Returns whether that goes on.
+    fn turn(&mut self) -> bool {
+        let t = self.turned.elapsed().as_secs_f64();
+        if let Some(answer) = &self.answer {
+            let alpha = motion::arriving_alpha(t).max(answer.field.alphaValue());
+            answer.field.setAlphaValue(alpha);
+        }
+        if let Some(old) = &self.faded {
+            let alpha = motion::leaving_alpha(t).min(old.alphaValue());
+            old.setAlphaValue(alpha);
+            if alpha <= 0.0 {
+                old.removeFromSuperview();
+                self.faded = None;
+            }
+        }
+        t < motion::MORPH && (self.answer.is_some() || self.faded.is_some())
     }
 
     /// A line of work under way, with the count of `tokens` after it once there is one.
@@ -263,12 +385,13 @@ impl Content {
 
     /// Sweeps `text` into the line of work under way. Returns whether there is one.
     pub fn say(&mut self, text: &str, mtm: MainThreadMarker) -> bool {
-        self.change_progress(|progress, _| progress.say(text, true, mtm))
+        self.working() && self.change_progress(|progress, _| progress.say(text, true, mtm))
     }
 
     /// Rolls the count after the line of work under way to `tokens`. Returns whether there is one.
     pub fn count(&mut self, tokens: &str, mtm: MainThreadMarker) -> bool {
-        self.change_progress(|progress, view| progress.count(tokens, true, view, mtm))
+        self.working()
+            && self.change_progress(|progress, view| progress.count(tokens, true, view, mtm))
     }
 
     fn change_progress(&mut self, change: impl FnOnce(&mut Progress, &NSView)) -> bool {
@@ -294,7 +417,7 @@ impl Content {
     /// Opens or closes the room for the director's rows below the line of work, and gives the
     /// messages that wait `queue` of it below those.
     pub fn set_rows(&mut self, open: bool, queue: f64) {
-        if self.progress.is_some() && (self.feed != open || self.queue != queue) {
+        if self.working() && (self.feed != open || self.queue != queue) {
             self.feed = open;
             self.queue = queue;
             self.raised |= open || queue > 0.0;
@@ -312,7 +435,8 @@ impl Content {
     pub fn set_box(&mut self, width: Option<f64>, animate: bool) {
         self.boxed = width.is_some();
         if let Some(progress) = self.progress.as_mut() {
-            progress.widen(width.unwrap_or(0.0), animate);
+            let own = if self.hearing { CARD } else { 0.0 };
+            progress.widen(width.unwrap_or(own), animate);
             self.fit_progress();
         }
         self.fit_hint(animate);
@@ -390,6 +514,10 @@ impl Content {
     /// Takes the size of the line of work, and of the voice below it. That row does not narrow
     /// under the bars.
     fn fit_progress(&mut self) {
+        if self.hearing {
+            self.fit_talk();
+            return;
+        }
         let Some(progress) = &self.progress else {
             return;
         };
@@ -404,9 +532,9 @@ impl Content {
         self.view.setFrameSize(NSSize::new(own, HEIGHT));
     }
 
-    /// Whether this is a line of work under way.
+    /// Whether this is a line of the director's work under way.
     pub fn working(&self) -> bool {
-        self.progress.is_some()
+        self.progress.is_some() && !self.monitor
     }
 
     /// Draws what moves inside the content. Returns whether something still does.
@@ -419,23 +547,34 @@ impl Content {
             }
             moving |= hint.alpha.moving() || self.under.moving();
         }
+        moving |= self.turn();
         moving
     }
 
     /// The card for a question: who asks, unless it is Huss itself, the question, a row for
-    /// each option, and what else the user can do.
+    /// each option, and what else the user can do. A question in a batch also shows its place in
+    /// the batch, the answer given before when it is gone back to, and how to move between them.
     pub fn question(shown: &QuestionView, mtm: MainThreadMarker) -> Content {
         let ask = &shown.ask;
         let idle = shown.phase == AskPhase::Idle;
         let source = (ask.owner.is_none() && !ask.source.is_empty())
             .then(|| label(&ask.source, HINT_SIZE, regular(), 0.5, mtm));
-        let hint = label(
-            "right ⇧ hold to speak, double-tap to type  ·  esc dismiss",
-            HINT_SIZE,
-            regular(),
-            0.45,
-            mtm,
-        );
+        let progress = shown.batch.as_ref().map(|batch| {
+            let text = if batch.index < batch.count {
+                format!("{} of {}", batch.index + 1, batch.count)
+            } else {
+                "Submit".to_owned()
+            };
+            label(&text, HINT_SIZE, regular(), 0.5, mtm)
+        });
+        let hint_text = match &shown.batch {
+            None => "right ⇧ hold to speak, double-tap to type  ·  esc dismiss",
+            Some(batch) if batch.index == batch.count => {
+                "enter or 1 submits  ·  ← or 2 goes back  ·  esc dismiss"
+            }
+            Some(_) => "← → or swipe to move  ·  right ⇧ speak, double-tap type  ·  esc dismiss",
+        };
+        let hint = label(hint_text, HINT_SIZE, regular(), 0.45, mtm);
         // How wide each option reads on one line.
         let natural: Vec<f64> = ask
             .options
@@ -479,15 +618,45 @@ impl Content {
         let question_height = fit(&question, inner).height;
         question.setFrame(question_frame(inner, question_height));
 
-        let source_height = source.as_ref().map_or(0.0, |s| s.frame().size.height + 4.0);
+        // A question gone back to in a batch shows the answer given before, to revise it.
+        let answer = shown
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.answered.as_ref())
+            .map(|answer| {
+                let text = format!("Your answer: {}", crate::ask::clip(answer.brief(), 300));
+                let field = wrapping(&text, ANSWER_SIZE, regular(), 0.7, inner, mtm);
+                let height = fit(&field, inner).height;
+                field.setFrame(NSRect::new(
+                    NSPoint::ZERO,
+                    NSSize::new(inner, height),
+                ));
+                (field, height)
+            });
+
+        let header_height = source
+            .as_ref()
+            .map_or(0.0, |s| s.frame().size.height + 4.0)
+            .max(progress.as_ref().map_or(0.0, |p| p.frame().size.height + 4.0));
+        let answer_height = answer.as_ref().map_or(0.0, |(_, height)| *height);
+        let answer_room = if answer.is_some() {
+            answer_height + SECTION_GAP
+        } else {
+            0.0
+        };
         let hint_height = hint.frame().size.height;
         let heights: Vec<f64> = options
             .iter()
             .map(|(_, size)| row_height(size.height))
             .collect();
         let rows_height = rows_block_height(&heights);
-        let fixed =
-            CARD_TOP + source_height + rows_height + SECTION_GAP + hint_height + CARD_BOTTOM;
+        let fixed = CARD_TOP
+            + header_height
+            + rows_height
+            + answer_room
+            + SECTION_GAP
+            + hint_height
+            + CARD_BOTTOM;
         let room = question_room(fixed, question_limit(mtm));
         let (shown_height, scrolls) = question_area(question_height, room);
         let height = (fixed + shown_height).ceil();
@@ -499,8 +668,16 @@ impl Content {
         if let Some(source) = source {
             source.setFrameOrigin(NSPoint::new(CARD_PAD, top - source.frame().size.height));
             view.addSubview(&source);
-            top -= source_height;
         }
+        if let Some(progress) = progress {
+            let size = progress.frame().size;
+            progress.setFrameOrigin(NSPoint::new(
+                width - CARD_PAD - size.width,
+                top - size.height,
+            ));
+            view.addSubview(&progress);
+        }
+        top -= header_height;
         top -= shown_height;
         let scroll = if scrolls {
             let page = NSView::initWithFrame(
@@ -548,6 +725,13 @@ impl Content {
             }
             add_row(&view, index, option, *size, row, mtm);
         }
+        if let Some((answer, _)) = answer {
+            answer.setFrame(NSRect::new(
+                NSPoint::new(CARD_PAD, CARD_BOTTOM + hint_height + SECTION_GAP),
+                NSSize::new(inner, answer_height),
+            ));
+            view.addSubview(&answer);
+        }
         // While the user answers aloud, the capsule's bars take the hint's place.
         hint.setFrameOrigin(NSPoint::new(CARD_PAD, CARD_BOTTOM));
         view.addSubview(&hint);
@@ -570,13 +754,24 @@ impl Content {
         content
     }
 
+    /// Whether this is a question in a batch, waiting for an answer, that Left/Right or a swipe
+    /// can move through.
+    pub fn steppable(&self) -> bool {
+        self.card.as_ref().is_some_and(|card| {
+            card.shown.batch.is_some() && card.shown.phase == AskPhase::Idle
+        })
+    }
+
     /// Slides the highlight when `shown` is the question already on show with only another option
     /// selected. Returns whether that was all there was to do.
     pub fn reselect(&mut self, shown: &QuestionView) -> bool {
         let Some(card) = self.card.as_mut() else {
             return false;
         };
-        if card.shown.ask != shown.ask || card.shown.phase != shown.phase {
+        if card.shown.ask != shown.ask
+            || card.shown.phase != shown.phase
+            || card.shown.batch != shown.batch
+        {
             return false;
         }
         // Each row has its own frame, taller when its label wraps.
@@ -590,7 +785,7 @@ impl Content {
             card.highlight.setFrame(frame);
             CATransaction::commit();
         }
-        card.shown.selected = shown.selected;
+        card.shown = shown.clone();
         true
     }
 
@@ -600,7 +795,7 @@ impl Content {
         let Some(card) = self
             .card
             .as_mut()
-            .filter(|card| card.shown.ask == shown.ask)
+            .filter(|card| card.shown.ask == shown.ask && card.shown.batch == shown.batch)
         else {
             return false;
         };
@@ -625,26 +820,32 @@ impl Content {
             0.45,
             mtm,
         );
-        let blocks = reply::parse(&shown.text);
-        let rows: Vec<_> = blocks.iter().map(|block| Row::new(block, mtm)).collect();
-        let widest = rows
-            .iter()
-            .map(|row| row.indent + fit(&row.text, f64::MAX).width)
-            .chain([hint.frame().size.width])
-            .fold(0.0, f64::max);
-        let width = place::step((widest + 2.0 * CARD_PAD).clamp(CARD, REPLY_MAX));
-        let inner = width - 2.0 * CARD_PAD;
+        let text = reply_text(&reply::parse(&shown.text));
+        let editor = reply_view(&text, mtm);
+        let manager = unsafe { editor.layoutManager() }.expect("a text view lays out its text");
+        let container =
+            unsafe { editor.textContainer() }.expect("a text view has a text container");
 
-        let heights: Vec<_> = rows
-            .iter()
-            .map(|row| fit(&row.text, inner - row.indent).height)
-            .collect();
-        let gap = |index: usize| match (index, rows[index].mark.is_some()) {
-            (0, _) => 0.0,
-            (_, true) if rows[index - 1].mark.is_some() => ITEM_GAP,
-            _ => BLOCK_GAP,
-        };
-        let whole: f64 = heights.iter().sum::<f64>() + (0..rows.len()).map(gap).sum::<f64>();
+        // The reply's natural width, laid out on one line, picks the card's width.
+        container.setContainerSize(NSSize::new(WIDE, WIDE));
+        manager.ensureLayoutForTextContainer(&container);
+        let widest = manager
+            .usedRectForTextContainer(&container)
+            .size
+            .width
+            .ceil();
+        let widest = widest.max(hint.frame().size.width);
+        let width = place::step((widest + 2.0 * EDGE).clamp(CARD, REPLY_MAX));
+        let inner = width - 2.0 * EDGE;
+
+        // At that width the reply takes the height it wraps to.
+        container.setContainerSize(NSSize::new(inner, WIDE));
+        manager.ensureLayoutForTextContainer(&container);
+        let whole = manager
+            .usedRectForTextContainer(&container)
+            .size
+            .height
+            .ceil();
         let limit = NSScreen::mainScreen(mtm).map_or(REPLY_HEIGHT, |screen| {
             REPLY_HEIGHT.min(screen.visibleFrame().size.height / 2.0)
         });
@@ -658,20 +859,13 @@ impl Content {
             NSView::alloc(mtm),
             NSRect::new(NSPoint::ZERO, NSSize::new(width, whole)),
         );
-        let mut top = whole;
-        for (index, (row, height)) in rows.iter().zip(&heights).enumerate() {
-            top -= gap(index) + height;
-            let size = NSSize::new(inner - row.indent, *height);
-            let origin = NSPoint::new(CARD_PAD + row.indent, top);
-            row.text.setFrame(NSRect::new(origin, size));
-            page.addSubview(&row.text);
-            if let Some(mark) = &row.mark {
-                let fit = mark.frame().size;
-                let x = origin.x - ITEM_INDENT;
-                mark.setFrameOrigin(NSPoint::new(x, top + height - fit.height));
-                page.addSubview(mark);
-            }
-        }
+        editor.setFrame(NSRect::new(
+            NSPoint::new(EDGE, 0.0),
+            NSSize::new(inner, whole),
+        ));
+        container.setContainerSize(NSSize::new(inner, whole));
+        manager.ensureLayoutForTextContainer(&container);
+        page.addSubview(&editor);
         let frame = NSRect::new(NSPoint::new(0.0, foot), NSSize::new(width, visible));
         let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
         scroll.setDrawsBackground(false);
@@ -867,12 +1061,39 @@ fn rows_size(own: f64, voiced: Option<f64>) -> NSSize {
     }
 }
 
+/// Puts `question` on its line: as one the live monitor `works` on, or above its answer.
+fn put_question(
+    line: &mut Progress,
+    question: &str,
+    works: bool,
+    animate: bool,
+    mtm: MainThreadMarker,
+) {
+    if works {
+        line.say(&one_line(&format!("Answering: {question}")), animate, mtm);
+    } else {
+        line.rest(&one_line(question), animate, mtm);
+    }
+}
+
+/// `text`, cut to what fits on one line of a card.
+fn one_line(text: &str) -> String {
+    let font = NSFont::systemFontOfSize(TEXT_SIZE);
+    let fits = |line: &str| progress::measure(line, &font) <= CARD - 2.0 * EDGE;
+    if fits(text) {
+        return text.to_owned();
+    }
+    let mut cut = text.to_owned();
+    while cut.pop().is_some() && !fits(&format!("{}…", cut.trim_end())) {}
+    format!("{}…", cut.trim_end())
+}
+
 /// The opening line of a reply in plain words, cut to [`REPLY_PREVIEW`] characters.
 fn reply_preview(text: &str) -> String {
     let plain = |spans: &[Span]| {
         spans
             .iter()
-            .map(|(text, _)| text.as_str())
+            .map(|span| span.text.as_str())
             .collect::<String>()
     };
     let line = match reply::parse(text).first() {
@@ -891,69 +1112,299 @@ fn reply_preview(text: &str) -> String {
     }
 }
 
-/// One block of a reply: its text, how far in it stands, and the bullet or number before it.
-struct Row {
-    text: Retained<NSTextField>,
-    indent: f64,
-    mark: Option<Retained<NSTextField>>,
-}
-
-impl Row {
-    fn new(block: &Block, mtm: MainThreadMarker) -> Row {
-        let (text, indent, mark) = match block {
-            Block::Heading(spans) => (styled(spans, QUESTION_SIZE, medium()), 0.0, None),
-            Block::Text(spans) => (styled(spans, TEXT_SIZE, regular()), 0.0, None),
-            Block::Item { depth, mark, text } => {
-                let mark = label(mark, TEXT_SIZE, regular(), 0.6, mtm);
-                let indent = ITEM_INDENT * (depth + 1) as f64;
-                (styled(text, TEXT_SIZE, regular()), indent, Some(mark))
-            }
-            Block::Code(code) => {
-                let spans = [(code.clone(), Style::Code)];
-                (styled(&spans, TEXT_SIZE, regular()), 0.0, None)
-            }
-        };
-        let field = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-        field.setSelectable(false);
-        field.setAttributedStringValue(&text);
-        Row {
-            text: field,
-            indent,
-            mark,
-        }
-    }
-}
-
 /// The size `field` takes in a column `width` wide.
 fn fit(field: &NSTextField, width: f64) -> NSSize {
     let size = field.sizeThatFits(NSSize::new(width, f64::MAX));
     NSSize::new(size.width.ceil(), size.height.ceil())
 }
 
-/// `spans` as white text of `size`: bold in medium weight, code in a fixed-width font.
-fn styled(spans: &[Span], size: f64, weight: NSFontWeight) -> Retained<NSAttributedString> {
+/// Wide enough for any line of a reply to lay out without wrapping.
+const WIDE: f64 = 1_000_000.0;
+
+/// One paragraph of a reply: its runs of text, and the mark before the first line when it is a
+/// list item, at `indent`.
+struct Line<'a> {
+    spans: &'a [Span],
+    size: f64,
+    weight: NSFontWeight,
+    spacing: f64,
+    newline: bool,
+    mark: Option<(&'a str, f64)>,
+}
+
+/// All of `blocks` as one attributed string for the reply card's text view: a paragraph per block
+/// (one per line of code), with the gap to the next block as its paragraph spacing.
+fn reply_text(blocks: &[Block]) -> Retained<NSAttributedString> {
     let whole = NSMutableAttributedString::new();
-    for (text, style) in spans {
-        let (font, alpha) = match style {
-            Style::Plain => (NSFont::systemFontOfSize_weight(size, weight), 0.92),
-            Style::Bold => (NSFont::systemFontOfSize_weight(size, bold()), 1.0),
+    let last = blocks.len().saturating_sub(1);
+    for (index, block) in blocks.iter().enumerate() {
+        let next = blocks.get(index + 1);
+        let items = matches!(block, Block::Item { .. })
+            && next.is_some_and(|next| matches!(next, Block::Item { .. }));
+        let spacing = if index == last {
+            0.0
+        } else if items {
+            ITEM_GAP
+        } else {
+            BLOCK_GAP
+        };
+        match block {
+            Block::Heading(spans) => {
+                let line = Line {
+                    spans,
+                    size: QUESTION_SIZE,
+                    weight: medium(),
+                    spacing,
+                    newline: index != last,
+                    mark: None,
+                };
+                whole.appendAttributedString(&paragraph(line));
+            }
+            Block::Text(spans) => {
+                let line = Line {
+                    spans,
+                    size: TEXT_SIZE,
+                    weight: regular(),
+                    spacing,
+                    newline: index != last,
+                    mark: None,
+                };
+                whole.appendAttributedString(&paragraph(line));
+            }
+            Block::Item { depth, mark, text } => {
+                let indent = ITEM_INDENT * (*depth + 1) as f64;
+                let line = Line {
+                    spans: text,
+                    size: TEXT_SIZE,
+                    weight: regular(),
+                    spacing,
+                    newline: index != last,
+                    mark: Some((mark, indent)),
+                };
+                whole.appendAttributedString(&paragraph(line));
+            }
+            Block::Code(code) => {
+                let lines: Vec<&str> = code.split('\n').collect();
+                let last_line = lines.len().saturating_sub(1);
+                for (at, text) in lines.iter().enumerate() {
+                    let spans = [Span {
+                        text: (*text).to_owned(),
+                        style: Style::Code,
+                        link: None,
+                    }];
+                    let line = Line {
+                        spans: &spans,
+                        size: TEXT_SIZE,
+                        weight: regular(),
+                        spacing: if at == last_line { spacing } else { 0.0 },
+                        newline: index != last || at != last_line,
+                        mark: None,
+                    };
+                    whole.appendAttributedString(&paragraph(line));
+                }
+            }
+        }
+    }
+    Retained::into_super(whole)
+}
+
+/// One paragraph: its list mark and text in white at `size` (bold heavier, code monospaced and
+/// dimmer), links in their colour under a line, and the paragraph's indent and spacing. A
+/// `newline` ends the paragraph for the next one; without it this is the reply's last line.
+fn paragraph(line: Line) -> Retained<NSAttributedString> {
+    let style = NSMutableParagraphStyle::new();
+    style.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    style.setParagraphSpacing(line.spacing);
+    if let Some((_, indent)) = line.mark {
+        style.setFirstLineHeadIndent(indent - ITEM_INDENT);
+        style.setHeadIndent(indent);
+        let options: Retained<NSDictionary<NSTextTabOptionKey, AnyObject>> = NSDictionary::new();
+        // SAFETY: NSTextTab's initialiser; an empty options dictionary is what it takes.
+        let tab = unsafe {
+            NSTextTab::initWithTextAlignment_location_options(
+                NSTextTab::alloc(),
+                NSTextAlignment::Left,
+                indent,
+                &options,
+            )
+        };
+        style.addTabStop(&tab);
+    }
+    let piece = NSMutableAttributedString::new();
+    if let Some((mark, _)) = line.mark {
+        let font = NSFont::systemFontOfSize_weight(line.size, line.weight);
+        let color = NSColor::colorWithWhite_alpha(1.0, 0.6);
+        let (font, color): (&AnyObject, &AnyObject) = (&font, &color);
+        // SAFETY: AppKit's own keys, each with the kind of object it takes.
+        let attrs = unsafe {
+            let keys = [NSFontAttributeName, NSForegroundColorAttributeName];
+            NSDictionary::from_slices(&keys, &[font, color])
+        };
+        let text = format!("{mark}\t");
+        // SAFETY: the same keys, with their own kinds of objects.
+        let mark =
+            unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(&text), &attrs) };
+        piece.appendAttributedString(&mark);
+    }
+    for span in line.spans {
+        let (font, alpha) = match span.style {
+            Style::Plain => (
+                NSFont::systemFontOfSize_weight(line.size, line.weight),
+                0.92,
+            ),
+            Style::Bold => (NSFont::systemFontOfSize_weight(line.size, bold()), 1.0),
             Style::Code => {
-                let font = NSFont::monospacedSystemFontOfSize_weight(size - 1.0, regular());
+                let font = NSFont::monospacedSystemFontOfSize_weight(line.size - 1.0, regular());
                 (font, 0.8)
             }
         };
-        let color = NSColor::colorWithWhite_alpha(1.0, alpha);
+        let color = if span.link.is_some() {
+            link_color()
+        } else {
+            NSColor::colorWithWhite_alpha(1.0, alpha)
+        };
         let (font, color): (&AnyObject, &AnyObject) = (&font, &color);
         // SAFETY: AppKit's own keys, each with the kind of object it takes.
         let part = unsafe {
             let keys = [NSFontAttributeName, NSForegroundColorAttributeName];
             let attributes = NSDictionary::from_slices(&keys, &[font, color]);
-            NSAttributedString::new_with_attributes(&NSString::from_str(text), &attributes)
+            NSAttributedString::new_with_attributes(&NSString::from_str(&span.text), &attributes)
         };
-        whole.appendAttributedString(&part);
+        let start = piece.length();
+        let length = NSString::from_str(&span.text).length();
+        piece.appendAttributedString(&part);
+        let range = NSRange::new(start, length);
+        if let Some(url) = &span.link
+            && let Some(url) = NSURL::URLWithString(&NSString::from_str(url))
+        {
+            let underline = NSNumber::numberWithInteger(NSUnderlineStyle::Single.0);
+            let (url, underline): (&AnyObject, &AnyObject) = (&url, &underline);
+            // SAFETY: NSLink takes a URL, underline a number, and the range is the span just
+            // appended.
+            unsafe {
+                piece.addAttribute_value_range(NSLinkAttributeName, url, range);
+                piece.addAttribute_value_range(NSUnderlineStyleAttributeName, underline, range);
+            }
+        }
     }
-    Retained::into_super(whole)
+    if line.newline {
+        let font = NSFont::systemFontOfSize_weight(line.size, line.weight);
+        let color = NSColor::colorWithWhite_alpha(1.0, 0.92);
+        let (font, color): (&AnyObject, &AnyObject) = (&font, &color);
+        // SAFETY: AppKit's own keys, each with the kind of object it takes.
+        let piece_nl = unsafe {
+            let keys = [NSFontAttributeName, NSForegroundColorAttributeName];
+            let attributes = NSDictionary::from_slices(&keys, &[font, color]);
+            NSAttributedString::new_with_attributes(ns_string!("\n"), &attributes)
+        };
+        piece.appendAttributedString(&piece_nl);
+    }
+    let whole = NSRange::new(0, piece.length());
+    let style: &AnyObject = &style;
+    // SAFETY: NSParagraphStyle is what the key takes, over the paragraph just built.
+    unsafe {
+        piece.addAttribute_value_range(NSParagraphStyleAttributeName, style, whole);
+    }
+    Retained::into_super(piece)
 }
+
+/// The light blue links are drawn in on the dark glass.
+fn link_color() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.55, 0.76, 1.0, 1.0)
+}
+
+/// The reply card's text view: read-only and selectable, the whole reply in one text so a
+/// selection crosses blocks and lists, with links that open when clicked.
+fn reply_view(text: &NSAttributedString, mtm: MainThreadMarker) -> Retained<Selectable> {
+    let view = Selectable::alloc(mtm).set_ivars(NoIvars);
+    // SAFETY: NSTextView's designated initialiser.
+    let view: Retained<Selectable> = unsafe {
+        msg_send![
+            super(view),
+            initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(1.0, 1.0))
+        ]
+    };
+    let container = unsafe { view.textContainer() }.expect("a text view has a text container");
+    container.setLineFragmentPadding(0.0);
+    container.setWidthTracksTextView(false);
+    container.setHeightTracksTextView(false);
+    view.setTextContainerInset(NSSize::ZERO);
+    view.setMinSize(NSSize::ZERO);
+    view.setHorizontallyResizable(false);
+    view.setVerticallyResizable(false);
+    view.setEditable(false);
+    view.setSelectable(true);
+    view.setDrawsBackground(false);
+    view.setUsesFontPanel(false);
+    view.setAutomaticLinkDetectionEnabled(false);
+    let color = link_color();
+    let underline = NSNumber::numberWithInteger(NSUnderlineStyle::Single.0);
+    let (color, underline): (&AnyObject, &AnyObject) = (&color, &underline);
+    // SAFETY: AppKit's own keys, each with the kind of object it takes.
+    let attributes = unsafe {
+        let keys = [
+            NSForegroundColorAttributeName,
+            NSUnderlineStyleAttributeName,
+        ];
+        NSDictionary::from_slices(&keys, &[color, underline])
+    };
+    // SAFETY: attribute names and values of the kinds AppKit documents for them.
+    unsafe { view.setLinkTextAttributes(Some(&attributes)) };
+    let storage = unsafe { view.textStorage() }.expect("a text view has a text store");
+    storage.setAttributedString(text);
+    view
+}
+
+/// Whether `view` is a reply's text, which takes clicks for selecting and opening links.
+pub fn takes_clicks(view: &NSView) -> bool {
+    view.isKindOfClass(Selectable::class())
+}
+
+struct NoIvars;
+
+define_class!(
+    // SAFETY: NSTextView has no subclassing requirements that this breaks, and Selectable does
+    // not implement Drop.
+    #[unsafe(super(NSTextView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = NoIvars]
+    /// A reply's text: selectable with the mouse, copying what is selected when the mouse comes
+    /// up, and opening a link when it is clicked.
+    struct Selectable;
+
+    impl Selectable {
+        /// A click on the card selects at once, though the card never takes the keyboard.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        /// A drag or a click that selects text copies it as soon as the mouse comes up: the card
+        /// keeps the keyboard where it was, so there is no Cmd+C to reach for, and the tracking
+        /// loop inside `super` has the release by the time it returns.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+            let range = self.selectedRange();
+            if range.length > 0 {
+                let selected = self.string().substringWithRange(range);
+                insert::copy_plain(&selected.to_string());
+            }
+        }
+
+        /// Opens a clicked link in its own app, the default browser for an address.
+        #[unsafe(method(clickedOnLink:atIndex:))]
+        fn clicked_on_link(&self, link: &AnyObject, _index: NSUInteger) {
+            if let Some(url) = link.downcast_ref::<NSURL>() {
+                NSWorkspace::sharedWorkspace().openURL(url);
+            } else if let Some(text) = link.downcast_ref::<NSString>()
+                && let Some(url) = NSURL::URLWithString(text)
+            {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
+        }
+    }
+);
 
 /// One option: its number on a keycap, and its label at `size`, wrapped onto as many lines as it
 /// needs, both centred in `row`.
@@ -1089,6 +1540,17 @@ mod tests {
         let shown = reply_preview(&long);
         assert_eq!(shown.chars().count(), REPLY_PREVIEW);
         assert!(shown.ends_with('…'));
+    }
+
+    #[test]
+    fn a_long_question_is_cut_to_the_line() {
+        assert_eq!(one_line("What is a mutex?"), "What is a mutex?");
+        let long = one_line(&"word ".repeat(40));
+        let font = NSFont::systemFontOfSize(TEXT_SIZE);
+        for line in [long, one_line(&"問".repeat(60))] {
+            let width = progress::measure(&line, &font);
+            assert!(line.ends_with('…') && (400.0..=436.0).contains(&width), "{line} {width}");
+        }
     }
 
     #[test]

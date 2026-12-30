@@ -5,7 +5,7 @@
 //! The layers are for the main thread only.
 
 use crate::command::one_line;
-use crate::content::PADDING;
+use crate::content::{EDGE, PADDING};
 use crate::motion::{self, reduce_motion};
 use crate::progress::{
     Glide, WIDTH, measure, scale, soft_edges, text_height, text_layer, without_animation,
@@ -179,7 +179,7 @@ const RED: (f64, f64, f64) = (1.0, 0.42, 0.40);
 
 /// How many characters of what a tool works on a row has room for.
 fn target_chars(advance: f64) -> usize {
-    let inner = WIDTH - 2.0 * PADDING;
+    let inner = WIDTH - EDGE - PADDING;
     let room = (inner / advance).floor() as usize;
     room.saturating_sub(NAME_CHARS + NAME_GAP + TIME_GAP + TIME_CHARS)
 }
@@ -192,6 +192,7 @@ fn short_name(name: &str) -> String {
         "NotebookEdit" => "Edit",
         "open_url" | "open_app" | "open_tmux_session" => "Open",
         "full_screen" => "Window",
+        "find_context" => "Locate",
         "run_raycast_script" => "Raycast",
         "start_claude_session" => "Start",
         "list_sessions" => "Sessions",
@@ -379,7 +380,7 @@ impl Feed {
         let position = self.position.at(now);
         let advance = self.advance;
         let height = text_height(self.font.ascender());
-        let inner = (width - 2.0 * PADDING).max(0.0);
+        let inner = (width - EDGE - PADDING).max(0.0);
         without_animation(|| {
             let size = NSSize::new(width, BOTTOM + PITCH * ROWS as f64);
             self.layer.setFrame(NSRect::new(NSPoint::ZERO, size));
@@ -391,7 +392,7 @@ impl Feed {
                 // The row's text starts where the status above it starts; its time ends where
                 // the status's count ends.
                 row.layer.setFrame(NSRect::new(
-                    NSPoint::new(PADDING, y),
+                    NSPoint::new(EDGE, y),
                     NSSize::new(inner, PITCH),
                 ));
                 // A new one comes up from below.
@@ -540,6 +541,6 @@ mod tests {
         let target = target_chars(advance);
         assert_eq!(target, 39);
         let columns = NAME_CHARS + NAME_GAP + target + TIME_GAP + TIME_CHARS;
-        assert!(columns as f64 * advance <= WIDTH - 2.0 * PADDING);
+        assert!(columns as f64 * advance <= WIDTH - EDGE - PADDING);
     }
 }

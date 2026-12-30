@@ -9,8 +9,23 @@ pub enum Style {
     Code,
 }
 
-/// Text in one style.
-pub type Span = (String, Style);
+/// Text in one style, with the address it links to when it is a link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub text: String,
+    pub style: Style,
+    pub link: Option<String>,
+}
+
+impl Span {
+    fn new(text: &str, style: Style, link: Option<&str>) -> Span {
+        Span {
+            text: text.to_owned(),
+            style,
+            link: link.map(str::to_owned),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
@@ -125,35 +140,61 @@ fn item(line: &str) -> Option<(String, &str)> {
 }
 
 /// Splits a run of text by its bold and code marks, and drops the marks of links and italics.
+/// Links, written as `[label](address)` or as an address itself, keep the address they open.
 fn spans(text: &str) -> Vec<Span> {
+    spans_in(text, None)
+}
+
+/// As [`spans`], with `href` the address of the link this run is the label of, if it is one.
+fn spans_in(text: &str, href: Option<&str>) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::new();
-    let mut add = |text: &str, style: Style| match out.last_mut() {
-        Some((last, kind)) if *kind == style => last.push_str(text),
-        _ if text.is_empty() => {}
-        _ => out.push((text.to_owned(), style)),
+    let mut add = |text: &str, style: Style, link: Option<&str>| {
+        if text.is_empty() {
+            return;
+        }
+        let link = link.or(href);
+        match out.last_mut() {
+            Some(last) if last.style == style && last.link.as_deref() == link => {
+                last.text.push_str(text);
+            }
+            _ => out.push(Span::new(text, style, link)),
+        }
     };
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         if let Some((code, after)) = enclosed(rest, "`") {
-            add(code, Style::Code);
+            add(code, Style::Code, None);
             rest = after;
         } else if let Some((bold, after)) = enclosed(rest, "**").or(enclosed(rest, "__")) {
-            for (part, style) in spans(bold) {
-                let code = style == Style::Code;
-                add(&part, if code { style } else { Style::Bold });
+            for part in spans_in(bold, href) {
+                let style = if part.style == Style::Code {
+                    part.style
+                } else {
+                    Style::Bold
+                };
+                add(&part.text, style, part.link.as_deref());
             }
             rest = after;
         } else if let Some((italic, after)) = enclosed(rest, "*") {
-            for (part, style) in spans(italic) {
-                add(&part, style);
+            for part in spans_in(italic, href) {
+                add(&part.text, part.style, part.link.as_deref());
             }
             rest = after;
-        } else if let Some((label, after)) = link(rest) {
-            add(label, Style::Plain);
+        } else if href.is_none()
+            && let Some((label, url, after)) = link(rest)
+        {
+            for part in spans_in(label, Some(url)) {
+                add(&part.text, part.style, part.link.as_deref());
+            }
+            rest = after;
+        } else if href.is_none()
+            && let Some((url, after)) = bare_url(rest)
+        {
+            add(url, Style::Plain, Some(url));
             rest = after;
         } else {
             let (one, after) = rest.split_at(c.len_utf8());
-            add(one, Style::Plain);
+            add(one, Style::Plain, None);
             rest = after;
         }
     }
@@ -170,10 +211,40 @@ fn enclosed<'a>(text: &'a str, mark: &str) -> Option<(&'a str, &'a str)> {
     hugs.then(|| (inside, &after[mark.len()..]))
 }
 
-fn link(text: &str) -> Option<(&str, &str)> {
+/// A Markdown link `[label](address)`: its label, its address, and what comes after.
+fn link(text: &str) -> Option<(&str, &str, &str)> {
     let (label, rest) = text.strip_prefix('[')?.split_once("](")?;
-    let (_, after) = rest.split_once(')')?;
-    (!label.contains(['[', '\n'])).then_some((label, after))
+    let (url, after) = rest.split_once(')')?;
+    let real = !url.is_empty() && !url.contains(['\n', ' ']);
+    (!label.contains(['[', '\n']) && real).then_some((label, url, after))
+}
+
+/// An address written as itself at the start of `text`, and what comes after it. Punctuation
+/// that belongs to the sentence around it stays there.
+fn bare_url(text: &str) -> Option<(&str, &str)> {
+    let scheme = ["https://", "http://"]
+        .into_iter()
+        .find(|scheme| text.starts_with(scheme))?;
+    let end = text
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`'))
+        .unwrap_or(text.len());
+    let mut url = &text[..end];
+    while let Some(last) = url.chars().last() {
+        let count =
+            |open: char, close: char| url.matches(close).count() > url.matches(open).count();
+        let trim = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' => true,
+            ')' => count('(', ')'),
+            ']' => count('[', ']'),
+            '}' => count('{', '}'),
+            _ => false,
+        };
+        if !trim || url.len() <= scheme.len() {
+            break;
+        }
+        url = &url[..url.len() - last.len_utf8()];
+    }
+    (url.len() > scheme.len()).then(|| (url, &text[url.len()..]))
 }
 
 #[cfg(test)]
@@ -181,7 +252,11 @@ mod tests {
     use super::*;
 
     fn plain(text: &str) -> Vec<Span> {
-        vec![(text.into(), Style::Plain)]
+        vec![Span::new(text, Style::Plain, None)]
+    }
+
+    fn link(text: &str, url: &str) -> Span {
+        Span::new(text, Style::Plain, Some(url))
     }
 
     #[test]
@@ -202,8 +277,8 @@ mod tests {
                     0,
                     "•",
                     vec![
-                        ("Local".into(), Style::Bold),
-                        (" index".into(), Style::Plain)
+                        Span::new("Local", Style::Bold, None),
+                        Span::new(" index", Style::Plain, None)
                     ]
                 ),
                 item(1, "•", plain("nested")),
@@ -211,9 +286,9 @@ mod tests {
                     0,
                     "2.",
                     vec![
-                        ("Run ".into(), Style::Plain),
-                        ("ls".into(), Style::Code),
-                        ("\nnow".into(), Style::Plain)
+                        Span::new("Run ", Style::Plain, None),
+                        Span::new("ls", Style::Code, None),
+                        Span::new("\nnow", Style::Plain, None)
                     ]
                 ),
                 Block::Code("ls -a\n\nls".into()),
@@ -238,9 +313,47 @@ mod tests {
         }
         assert_eq!(
             spans("see [the *docs*](https://x.y) or *this*"),
-            plain("see the *docs* or this")
+            vec![
+                Span::new("see ", Style::Plain, None),
+                link("the docs", "https://x.y"),
+                Span::new(" or this", Style::Plain, None),
+            ]
         );
         assert_eq!(parse("```\nunclosed"), [Block::Code("unclosed".into())]);
         assert!(parse(" \n\n").is_empty());
+    }
+
+    #[test]
+    fn a_link_keeps_its_address_and_a_written_address_is_a_link() {
+        let url = "https://app.notion.com/p/445ce790c62d81558d1edb9d74c72585?pvs=204";
+        assert_eq!(
+            spans(&format!("Open {url} now.")),
+            vec![
+                Span::new("Open ", Style::Plain, None),
+                link(url, url),
+                Span::new(" now.", Style::Plain, None),
+            ]
+        );
+        // Punctuation around an address belongs to the sentence, not the address.
+        assert_eq!(
+            spans("(see https://x.y/a_(b))."),
+            vec![
+                Span::new("(see ", Style::Plain, None),
+                link("https://x.y/a_(b)", "https://x.y/a_(b)"),
+                Span::new(").", Style::Plain, None),
+            ]
+        );
+        // A link's label keeps the styles inside it, and never becomes a link of its own.
+        assert_eq!(
+            spans("[**the** `docs`](https://x.y)"),
+            vec![
+                Span::new("the", Style::Bold, Some("https://x.y")),
+                Span::new(" ", Style::Plain, Some("https://x.y")),
+                Span::new("docs", Style::Code, Some("https://x.y")),
+            ]
+        );
+        // A scheme alone or a word that only looks like one stays plain text.
+        assert_eq!(spans("https:// x"), plain("https:// x"));
+        assert_eq!(spans("http:/x"), plain("http:/x"));
     }
 }

@@ -19,17 +19,26 @@ pub enum CardKeys {
     None,
     /// A reply: Esc dismisses it, and the user types on in the app.
     Reply,
-    /// A question with this many options: their numbers, the arrows, Enter and Esc answer it. With
-    /// no options only Esc is the card's.
+    /// A question with this many options: their numbers, Up/Down, Enter and Esc answer it. With
+    /// no options only Esc is the card's, and Left/Right stay the app's.
     Question(u8),
+    /// A question in a batch: besides the same keys, Left and Right move to the previous and
+    /// next question even when there are no options.
+    Batch(u8),
 }
 
 impl CardKeys {
+    /// Marks [`CardKeys::Batch`] in the packed byte; option counts are far below it.
+    const BATCH: u8 = 64;
+
     fn pack(self) -> u8 {
         match self {
             CardKeys::None => 0,
             CardKeys::Reply => 1,
-            CardKeys::Question(options) => options.saturating_add(2),
+            CardKeys::Question(options) => options.saturating_add(2).min(Self::BATCH - 1),
+            CardKeys::Batch(options) => {
+                Self::BATCH | options.saturating_add(2).min(Self::BATCH - 1)
+            }
         }
     }
 
@@ -37,6 +46,7 @@ impl CardKeys {
         match packed {
             0 => CardKeys::None,
             1 => CardKeys::Reply,
+            more if more & Self::BATCH != 0 => CardKeys::Batch((more & !Self::BATCH) - 2),
             more => CardKeys::Question(more - 2),
         }
     }
@@ -76,7 +86,15 @@ fn card_key(key: u16, flags: u64, card: CardKeys) -> Option<AnswerKey> {
         (_, AnswerKey::Escape) => true,
         (CardKeys::Reply, _) => false,
         (CardKeys::Question(options), AnswerKey::Digit(digit)) => *digit <= options,
-        (CardKeys::Question(options), _) => options > 0,
+        (CardKeys::Question(options), AnswerKey::Up | AnswerKey::Down | AnswerKey::Enter) => {
+            options > 0
+        }
+        (CardKeys::Question(_), AnswerKey::Left | AnswerKey::Right) => false,
+        (CardKeys::Batch(options), AnswerKey::Digit(digit)) => *digit <= options,
+        (CardKeys::Batch(options), AnswerKey::Up | AnswerKey::Down | AnswerKey::Enter) => {
+            options > 0
+        }
+        (CardKeys::Batch(_), AnswerKey::Left | AnswerKey::Right) => true,
     })
 }
 
@@ -129,6 +147,8 @@ fn answer_key(key: u16) -> Option<AnswerKey> {
         86 => AnswerKey::Digit(4),
         126 => AnswerKey::Up,
         125 => AnswerKey::Down,
+        123 => AnswerKey::Left,
+        124 => AnswerKey::Right,
         36 | 76 => AnswerKey::Enter,
         53 => AnswerKey::Escape,
         _ => return None,
@@ -480,6 +500,27 @@ mod tests {
             card_key(enter, 0, CardKeys::Question(2)),
             Some(AnswerKey::Enter)
         );
+        // Left and Right are the app's on a question asked alone, and the batch's on one in a
+        // batch even with no options to pick from.
+        let (left, right) = (123, 124);
+        for key in [left, right] {
+            assert_eq!(card_key(key, 0, CardKeys::Question(2)), None);
+            assert_eq!(card_key(key, 0, CardKeys::Question(0)), None);
+            let batch = match key {
+                123 => Some(AnswerKey::Left),
+                124 => Some(AnswerKey::Right),
+                _ => None,
+            };
+            assert_eq!(card_key(key, 0, CardKeys::Batch(2)), batch);
+            assert_eq!(card_key(key, 0, CardKeys::Batch(0)), batch);
+            assert_eq!(card_key(key, 0, CardKeys::Reply), None);
+            assert_eq!(card_key(key, 0, CardKeys::None), None);
+        }
+        // A batch still answers by number, Up/Down and Enter only when it has options.
+        assert_eq!(card_key(enter, 0, CardKeys::Batch(2)), Some(AnswerKey::Enter));
+        assert_eq!(card_key(enter, 0, CardKeys::Batch(0)), None);
+        assert_eq!(CardKeys::unpack(CardKeys::Batch(4).pack()), CardKeys::Batch(4));
+        assert_eq!(CardKeys::unpack(CardKeys::Batch(0).pack()), CardKeys::Batch(0));
     }
 
     #[test]
@@ -508,5 +549,9 @@ mod tests {
         // Esc is always the card's, and pressing again works once the sentence is over.
         assert!(typing.answers(53, AnswerKey::Escape, at(1400)));
         assert!(typing.answers(18, AnswerKey::Digit(1), at(1800)));
+        // Left and Right in the middle of typing move the caret in the app, not the card.
+        typing.last = Some(at(1900));
+        assert!(!typing.answers(123, AnswerKey::Left, at(2000)));
+        assert!(typing.answers(123, AnswerKey::Left, at(2700)));
     }
 }

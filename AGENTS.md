@@ -69,7 +69,8 @@ cargo clippy --all-targets
 - Building needs Rust 1.88 or later, CMake and the Xcode command line tools.
 - With a code-signing certificate named `Huss Local Dev` in the login keychain, or one named in
   `HUSS_SIGN_ID`, macOS keeps the app's permissions from build to build.
-- `huss preview question+type` shows a state of the capsule beside the running app. `huss transcribe
+- `huss preview question+type` shows a state of the capsule beside the running app, and
+  `huss preview attach+trace` prints its size as it moves: it should go one way, without a jump. `huss transcribe
   FILE.wav` prints how many milliseconds a transcription took.
 - **Dictation has to stay fast.** Nothing may be added between letting go of the key and the text that
   needs the network, a disk or another model. Time `huss transcribe` before and after a change to
@@ -78,7 +79,7 @@ cargo clippy --all-targets
 - Where things are: `src/tap.rs` and `src/hotkey.rs` keys, `src/audio.rs` microphone, `src/model.rs`
   speech model, `src/session.rs` what the app does when, `src/overlay.rs` the capsule, `src/director.rs`
   and `src/command.rs` the director, `src/mcp.rs` and `src/ipc.rs` its tools, `src/monitor/` the live
-  monitor, `src/legacy.rs` the move from the old name, Earshot.
+  monitor and what the user attaches to it, `src/caption.rs` the line that says so, `src/locate.rs` where the user is, `src/legacy.rs` the move from the old name, Earshot.
 - [docs/guide.md](docs/guide.md) describes every behaviour. Keep it true when you change one.
 - To release: set the version in `Cargo.toml` and `bundle/Info.plist`, run `./bundle.sh release`, and
   attach `target/Huss.zip` and `target/SHA256SUMS` to the GitHub release. `install.sh` expects those names.

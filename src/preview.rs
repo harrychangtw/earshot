@@ -4,43 +4,144 @@
 //! where the capsule is, for `screencapture -R`.
 
 use crate::app;
-use crate::ask::Ask;
+use crate::ask::{Answer, Ask};
 use crate::feed::{self, Activity};
-use crate::monitor::View;
+use crate::monitor::{Attached, Kind, Said, View};
 use crate::place;
-use crate::session::{AskPhase, QuestionView, ReplyView, Status, Voice};
+use crate::session::{AskPhase, BatchView, For, QuestionView, ReplyView, Status, Voice};
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSScreen};
 use serde_json::json;
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NAMES: &str = "idle, listening, writing, progress, feed, queue, busy, message, question, \
-                     open, answering, reply, long, monitor, amiss, answer, dictating, transcribing or tour; with +type or +typed for the box to type in, \
-                     +talk to dictate, +grip for the tab, +ghost for a suggestion, \
-                     +close to close the box again";
+                     batch, submit, open, answering, reply, long, links, monitor, amiss, asking, answer, aside, again, asks, attach, dictating, transcribing or tour; \
+                     with +type or +typed for the box to type in, +context for what the monitor \
+                     was given, +talk to dictate, +grip for the pointer on the capsule, \
+                     +ghost for a suggestion, +close to close the box again, +trace to print the \
+                     capsule's size as it changes";
 /// How far above its own place the capsule is shown.
 const UP: f64 = 260.0;
 const SHOWN: Duration = Duration::from_secs(6);
+
+/// What the monitor of a preview has been given.
+const CONTEXT: &str = "AMD-ITRI 結案報告";
+
+const QUESTION: &str = "What is the difference between a process and a thread?";
+const ANSWER: &str = "A process is a running program with its own memory; a thread is a unit of \
+                      execution inside a process. Threads of the same process share its memory.";
+
+fn context() -> Option<Attached> {
+    Some(Attached {
+        kind: Kind::Folder,
+        name: CONTEXT.into(),
+    })
+}
+
+/// An answer, to the question of [`asking`] or to nobody's.
+fn said(text: &str, asked: bool) -> Said {
+    Said {
+        question: asked.then(|| QUESTION.into()),
+        text: text.into(),
+    }
+}
+
+/// The monitor has heard a question, maybe with the `answer` to an earlier one still up.
+fn asking(answer: Option<Said>) -> View {
+    View::Answering {
+        question: if answer.is_some() {
+            "And which of the two is faster to start?".into()
+        } else {
+            QUESTION.into()
+        },
+        answer,
+    }
+}
+
+/// Prints the milliseconds since `start`, and the size of the capsule and of the box to type in on
+/// it, whenever they change.
+fn trace(start: Instant, last: Option<[(f64, f64); 2]>) {
+    let sizes = app::preview_sizes();
+    if let Some([capsule, typed]) = sizes.filter(|_| sizes != last) {
+        println!(
+            "{:5} capsule {} x {}  box {} x {}",
+            start.elapsed().as_millis(),
+            capsule.0,
+            capsule.1,
+            typed.0,
+            typed.1
+        );
+    }
+    after(Duration::from_millis(4), move || trace(start, sizes));
+}
 
 fn after(delay: Duration, work: impl FnOnce() + Send + 'static) {
     let when = DispatchTime::try_from(delay).unwrap_or(DispatchTime::NOW);
     let _ = DispatchQueue::main().after(when, work);
 }
 
+fn ask(options: &[&str]) -> Ask {
+    Ask {
+        id: 1,
+        source: "huss UI".into(),
+        question: "Where should the drag tab go when the capsule is docked?".into(),
+        options: options.iter().map(|&option| option.to_owned()).collect(),
+        allow_free_text: true,
+        owner: None,
+    }
+}
+
 fn question(options: &[&str], phase: AskPhase) -> Status {
     Status::Question(QuestionView {
+        ask: ask(options),
+        selected: 0,
+        phase,
+        batch: None,
+    })
+}
+
+/// Question 2 of 4 in a batch, gone back to, with the answer it was given before.
+fn batch(options: &[&str]) -> Status {
+    Status::Question(QuestionView {
+        ask: ask(options),
+        selected: 1,
+        phase: AskPhase::Idle,
+        batch: Some(BatchView {
+            index: 1,
+            count: 4,
+            answered: Some(Answer::Choice {
+                index: 2,
+                label: "At the left end".into(),
+            }),
+        }),
+    })
+}
+
+/// The final submit step of a batch, with every question answered.
+fn submit() -> Status {
+    Status::Question(QuestionView {
         ask: Ask {
-            id: 1,
+            id: 9,
             source: "huss UI".into(),
-            question: "Where should the drag tab go when the capsule is docked?".into(),
-            options: options.iter().map(|&option| option.to_owned()).collect(),
-            allow_free_text: true,
+            question: "Submit these answers?\n\
+                       1. Where should the drag tab go when the capsule is docked? — At the left end\n\
+                       2. Which browser do you prefer? — Safari\n\
+                       3. Which profile should it open with? — Work\n\
+                       4. Should the tab hide itself while you type? — Yes"
+                .into(),
+            options: vec!["Submit".into(), "Back".into()],
+            allow_free_text: false,
             owner: None,
         },
         selected: 0,
-        phase,
+        phase: AskPhase::Idle,
+        batch: Some(BatchView {
+            index: 4,
+            count: 4,
+            answered: None,
+        }),
     })
 }
 
@@ -68,18 +169,19 @@ fn status(name: &str) -> Result<Option<Status>, String> {
             text: "Writing release-prompts.md…".into(),
             voice: Voice::CommandListening,
         },
-        "monitor" => Status::Monitor(View::Listening),
+        "asking" => Status::Monitor(asking(None)),
+        "again" => Status::Monitor(asking(Some(said(ANSWER, true)))),
+        "monitor" | "asks" | "attach" => Status::Monitor(View::Listening),
         "amiss" => Status::Monitor(View::Quiet("Listening to the microphone only".into())),
-        "answer" => Status::Monitor(View::Answer(
-            "A process is a running program with its own memory; a thread is a unit of execution \
-             inside a process. Threads of the same process share its memory."
-                .into(),
-        )),
+        "answer" => Status::Monitor(View::Answer(said(ANSWER, true))),
+        "aside" => Status::Monitor(View::Answer(said("ITRI is Taiwan's Industrial Technology Research Institute.", false))),
         "message" => Status::Message {
             text: "Copied. Paste it with Command V".into(),
             beep: false,
         },
         "question" => question(&options, AskPhase::Idle),
+        "batch" => batch(&options),
+        "submit" => submit(),
         "open" => question(&[], AskPhase::Idle),
         "answering" => question(&options, AskPhase::Listening),
         "reply" => reply("The build passed and the app is running again."),
@@ -87,6 +189,11 @@ fn status(name: &str) -> Result<Option<Status>, String> {
             "The build passed and the installed app is running again. Three things changed:\n\n\
              - The box and the card are one surface.\n- Queued messages are rows you can click.\n\
              - The capsule can be dragged by its tab.",
+        ),
+        "links" => reply(
+            "The notes are on [Notion](https://app.notion.com/p/445ce790c62d81558d1edb9d74c72585?pvs=204), \
+             or open https://app.notion.com/p/445ce790c62d81558d1edb9d74c72585?pvs=204 directly.\n\n\
+             - The **first** point has `code` in it.\n- The second reads https://example.com/docs.",
         ),
         _ => return Err(format!("no preview {name:?}: {NAMES}")),
     }))
@@ -119,7 +226,13 @@ pub fn run(name: &str) -> Result<(), String> {
         place::drag(0.0, UP, screen.visibleFrame());
     }
     let asks = matches!(shown, Some(Status::Question(_)));
-    if state == "monitor" || state == "answer" {
+    let monitors = matches!(shown, Some(Status::Monitor(_)));
+    let to = match (asks, monitors) {
+        (true, _) => For::Answer(1),
+        (_, true) => For::Monitor,
+        _ => For::Director,
+    };
+    if monitors {
         // Someone who speaks in phrases.
         std::thread::spawn(|| {
             for step in 0u32.. {
@@ -134,8 +247,47 @@ pub fn run(name: &str) -> Result<(), String> {
         // It only ever follows a recording.
         app::preview(Status::Listening);
     }
-    if let Some(shown) = shown {
-        app::preview(shown);
+    match shown {
+        Some(Status::Monitor(view)) => {
+            let context = context().filter(|_| extras.iter().any(|extra| extra == "context"));
+            app::preview_monitor(view, context);
+        }
+        Some(shown) => app::preview(shown),
+        None => {}
+    }
+    if state == "asks" {
+        // A question is heard and answered, and so is another while that answer is up; the last one
+        // has no answer.
+        let context = context().filter(|_| extras.iter().any(|extra| extra == "context"));
+        let views = [
+            (1000, asking(None)),
+            (2000, View::Answer(said(ANSWER, true))),
+            (3000, asking(Some(said(ANSWER, true)))),
+            (3800, View::Answer(Said {
+                question: Some("And which of the two is faster to start?".into()),
+                text: "A thread: it shares the memory that is there already.".into(),
+            })),
+            (4500, asking(None)),
+            (5300, View::Listening),
+        ];
+        for (at, view) in views {
+            after(Duration::from_millis(at), {
+                let context = context.clone();
+                move || app::preview_monitor(view, context)
+            });
+        }
+    }
+    if state == "attach" {
+        // The box opens, a context is typed and sent, an answer comes and goes, and the monitor
+        // starts to sum up.
+        let at = Duration::from_millis;
+        after(at(1000), || app::preview_box(For::Monitor, Some(CONTEXT)));
+        after(at(2000), app::preview_send);
+        after(at(3000), || app::preview_monitor(View::Answer(said(ANSWER, true)), context()));
+        after(at(4000), || app::preview_monitor(View::Listening, context()));
+        after(at(5000), || {
+            app::preview_monitor(View::Busy("Summing up…".into()), None);
+        });
     }
     if state == "feed" || state == "queue" {
         let waiting: &[&str] = match state.as_str() {
@@ -160,7 +312,7 @@ pub fn run(name: &str) -> Result<(), String> {
     if state == "tour" {
         // The box opens by itself, a card joins it and leaves again, and the box closes.
         let at = Duration::from_millis;
-        after(at(800), || app::preview_box(None, "Hello"));
+        after(at(800), || app::preview_box(For::Director, Some("Hello")));
         after(at(1800), || app::preview(reply("The build passed.")));
         after(at(2800), || app::preview(Status::Idle));
         after(at(3600), || app::preview(reply("The build passed.")));
@@ -168,10 +320,20 @@ pub fn run(name: &str) -> Result<(), String> {
     }
     for extra in extras {
         let draft = match extra.as_str() {
-            "type" => "",
-            "typed" => {
-                "Put it in the middle, but only while the pointer is on the capsule, so it stays out of the way"
+            // The box shows what the monitor has.
+            "type" if to == For::Monitor => None,
+            "type" => Some(""),
+            "typed" if to == For::Monitor => {
+                Some("~/Documents/AMD-ITRI 結案報告\nThis meeting decides what goes in the final report")
             }
+            "context" => continue,
+            "trace" => {
+                trace(Instant::now(), None);
+                continue;
+            }
+            "typed" => Some(
+                "Put it in the middle, but only while the pointer is on the capsule, so it stays out of the way",
+            ),
             // A dictation over whatever is on show.
             "talk" => {
                 after(Duration::from_millis(2300), || {
@@ -189,7 +351,7 @@ pub fn run(name: &str) -> Result<(), String> {
             }
             "ghost" => {
                 after(Duration::from_millis(1800), || {
-                    app::preview_box(None, "great, now please")
+                    app::preview_box(For::Director, Some("great, now please"))
                 });
                 after(Duration::from_millis(2000), || {
                     app::preview_ghost(" commit the fix and push it")
@@ -199,7 +361,7 @@ pub fn run(name: &str) -> Result<(), String> {
             _ => return Err(format!("no extra {extra:?}: {NAMES}")),
         };
         after(Duration::from_millis(1800), move || {
-            app::preview_box(asks.then_some(1), draft);
+            app::preview_box(to, draft);
         });
     }
     after(Duration::from_secs(3), || {

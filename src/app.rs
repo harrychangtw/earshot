@@ -3,19 +3,20 @@
 use crate::ask::Answer;
 use crate::audio::{Input, Recording};
 use crate::command;
+use crate::hlog;
 use crate::compose::{self, Composer, Dictation};
 use crate::config::{self, Config};
 use crate::director;
 use crate::feed::Activity;
 use crate::ffi::{AXIsProcessTrustedWithOptions, CFTypeRef, kAXTrustedCheckOptionPrompt};
 use crate::grip::{self, Grip, Move};
-use crate::hotkey::Command;
-use crate::monitor::{self, Monitor, Update, View};
+use crate::hotkey::{AnswerKey, Command};
+use crate::monitor::{self, Attached, Monitor, Update, View};
 use crate::insert::{front_app, restore_now};
 use crate::menu::Menu;
-use crate::overlay::{self, Fold, Hooks, Overlay};
+use crate::overlay::{self, Gesture, Hooks, Overlay};
 use crate::reports::{self, Reports};
-use crate::session::{Event, Finished, Problem, Session, Stage, Status, Task, Voice};
+use crate::session::{Event, Finished, For, Problem, Session, Stage, Status, Task, Voice};
 use crate::sessions::{self, Unshown};
 use crate::tap::CardKeys;
 use crate::writer::{Job, spawn};
@@ -43,6 +44,10 @@ const ACCESSIBILITY: &str =
 const SETTLE_MS: [u64; 4] = [300, 1000, 3000, 10_000];
 const TRUST_RECHECK: Duration = Duration::from_secs(60);
 
+/// How long right Shift must be held before the listening pill unfolds. A tap, or the first of the
+/// two taps that open the box to type to the director, is over before then and shows no animation.
+const HOLD_REVEAL: Duration = Duration::from_millis(180);
+
 struct Screen {
     menu: Menu,
     overlay: Overlay,
@@ -58,6 +63,10 @@ struct Screen {
     /// What the live monitor shows while the capsule has nothing else, and the number of the run.
     monitor: Option<View>,
     monitor_run: u64,
+    /// A right Shift hold waiting for its listening pill: its number.
+    hold: Option<u64>,
+    /// Counts the holds that waited, so an older timer knows it is no longer the one.
+    holds: u64,
     /// The capsule is left out of screen shares: until when.
     private: Private,
     /// Hands overlay timers back to the session thread.
@@ -96,7 +105,10 @@ fn show(status: Status) {
         _ => false,
     };
     tap::set_card_keys(match status {
-        Status::Question(ref view) => CardKeys::Question(view.ask.options.len() as u8),
+        Status::Question(ref view) => match view.batch {
+            Some(_) => CardKeys::Batch(view.ask.options.len() as u8),
+            None => CardKeys::Question(view.ask.options.len() as u8),
+        },
         Status::Reply(_) => CardKeys::Reply,
         _ => CardKeys::None,
     });
@@ -123,6 +135,32 @@ fn show_status(s: &mut Screen, status: &Status) {
         (Status::Idle | Status::Done, Some(monitor)) => monitor,
         _ => status,
     };
+    match status {
+        // A Shift press waits a moment before the pill unfolds, so a tap does not flash it.
+        Status::CommandListening if s.hold.is_none() => {
+            s.holds += 1;
+            let hold = s.holds;
+            s.hold = Some(hold);
+            let when = DispatchTime::try_from(HOLD_REVEAL).unwrap_or(DispatchTime::NOW);
+            let _ = DispatchQueue::main().after(when, move || {
+                with_screen(|s| {
+                    if s.hold == Some(hold) {
+                        s.hold = None;
+                        show_capsule(s, &Status::CommandListening);
+                        sync(s);
+                    }
+                });
+            });
+            return;
+        }
+        Status::CommandListening => return,
+        _ => s.hold = None,
+    }
+    show_capsule(s, status);
+}
+
+/// Shows `status` on the capsule itself, with its dictation in the box when it belongs there.
+fn show_capsule(s: &mut Screen, status: &Status) {
     let dictation = match status {
         Status::Listening => Some(Dictation::Listening),
         Status::Writing => Some(Dictation::Writing),
@@ -186,13 +224,22 @@ fn monitor_update(run: u64, update: Update) {
                         overlay::set_private(true, s.overlay.mtm());
                         s.menu.monitoring(true, s.overlay.mtm());
                     }
+                    if !view.listens() {
+                        end_context(s);
+                    }
                     s.monitor = Some(view.clone());
                     if idle {
                         s.overlay.show(&Status::Monitor(view));
                     }
                 }
-                Update::Heard(..) => {}
+                Update::Heard(..) | Update::Found(_) => {}
+                Update::Context(name) => {
+                    if listens(s) {
+                        s.overlay.set_context(name);
+                    }
+                }
                 Update::Over(result) => {
+                    end_context(s);
                     s.monitor = None;
                     s.menu.monitoring(false, s.overlay.mtm());
                     match result {
@@ -216,6 +263,21 @@ fn monitor_update(run: u64, update: Update) {
 fn begin_monitor(s: &mut Screen, run: u64) {
     s.monitor_run = run;
     s.monitor = None;
+    end_context(s);
+}
+
+/// Whether the live monitor listens, so that it can be given a context.
+fn listens(s: &Screen) -> bool {
+    s.monitor.as_ref().is_some_and(View::listens)
+}
+
+/// The monitor no longer listens: its context goes, and so does the box for it.
+fn end_context(s: &mut Screen) {
+    s.overlay.set_context(None);
+    if s.composer.is_for(For::Monitor) {
+        close_composer(s);
+    }
+    s.composer.forget_context();
 }
 
 /// Starts or finishes the live monitor, from the menu.
@@ -265,12 +327,19 @@ fn scroll_over_pill(x: f64, y: f64, dx: f64, dy: f64) {
             return;
         };
         if let Some(s) = screen.as_mut() {
+            let key = |key| Event::Key(Command::Answer(key), Instant::now());
             match s.overlay.scrolled((x, y), dx, dy) {
-                Some(Fold::Collapse) => {
+                Some(Gesture::Collapse) => {
                     let _ = s.events.send(Event::Collapse);
                 }
-                Some(Fold::Expand) => {
+                Some(Gesture::Expand) => {
                     let _ = s.events.send(Event::Expand);
+                }
+                Some(Gesture::Previous) => {
+                    let _ = s.events.send(key(AnswerKey::Left));
+                }
+                Some(Gesture::Next) => {
+                    let _ = s.events.send(key(AnswerKey::Right));
                 }
                 None => {}
             }
@@ -503,7 +572,7 @@ fn sync(s: &mut Screen) {
     s.overlay.set_box(s.composer.size());
     s.composer.follow(s.overlay.surface());
     follow_capsule(s);
-    let drafting = s.composer.is_for(None) && s.composer.begun();
+    let drafting = !s.composer.answers() && s.composer.begun();
     if s.drafting != drafting {
         s.drafting = drafting;
         let _ = s.events.send(Event::Drafting(drafting));
@@ -538,27 +607,36 @@ fn follow_question(s: &mut Screen, status: &Status) {
         return;
     }
     match status {
-        Status::Question(view) if !s.composer.is_for(Some(view.ask.id)) => {
-            compose(s, Some(view.ask.id), None);
+        Status::Question(view) if !s.composer.is_for(For::Answer(view.ask.id)) => {
+            compose(s, For::Answer(view.ask.id), None);
         }
         Status::Question(_) => {}
-        _ if s.composer.asked().is_some() => close_composer(s),
+        _ if s.composer.answers() => close_composer(s),
         _ => {}
     }
 }
 
-/// Opens the box to type in for question `ask` or the director. Closes it if it is open for that
-/// already and there is no new `draft` for it.
-fn compose(s: &mut Screen, ask: Option<u64>, draft: Option<String>) {
-    if s.composer.is_for(ask) && draft.is_none() {
+/// Opens the box to type in for `to`. Closes it if it is open for that already and there is no new
+/// `draft` for it.
+fn compose(s: &mut Screen, to: For, draft: Option<String>) {
+    // The same two taps close the director's box, opened from the menu while the monitor runs.
+    let open = s.composer.is_for(to) || to == For::Monitor && s.composer.is_for(For::Director);
+    if open && draft.is_none() {
         close_composer(s);
         return;
     }
+    if to == For::Monitor && !listens(s) {
+        // It ended between the key and here.
+        return;
+    }
     let from = s.overlay.give_way();
+    let from = from.or(s.overlay.at_foot().map(|size| (size, 1.0)));
     s.composer.set_width(s.overlay.box_width());
-    let number = ask.and_then(|ask| s.overlay.next_number(ask));
-    s.composer
-        .open(ask, number, draft, from, s.overlay.surface());
+    let number = match to {
+        For::Answer(ask) => s.overlay.next_number(ask),
+        _ => None,
+    };
+    s.composer.open(to, number, draft, from, s.overlay.surface());
     tap::set_composing(true);
     sync(s);
 }
@@ -566,7 +644,7 @@ fn compose(s: &mut Screen, ask: Option<u64>, draft: Option<String>) {
 fn close_composer(s: &mut Screen) {
     if s.composer.is_open() {
         tap::set_composing(false);
-        s.composer.close();
+        s.composer.close(s.overlay.room());
         take_dictation(s);
         sync(s);
     }
@@ -575,14 +653,18 @@ fn close_composer(s: &mut Screen) {
 /// Sends what is in the box. The pill takes the box over when it has nothing else to show, and
 /// otherwise the surface closes over its place.
 fn send_typed(s: &mut Screen) {
-    let Some((ask, text)) = s.composer.message() else {
+    let Some((to, text)) = s.composer.message() else {
         return;
     };
     tap::set_composing(false);
+    if to == For::Monitor {
+        // The box closes down onto the line with the name, which is known before all is read.
+        s.overlay.set_context(monitor::likely_name(&text));
+    }
     // Before the session hears that the draft is gone, which lets the next question up.
-    let _ = s.events.send(Event::Typed { ask, text });
-    if s.overlay.occupied() {
-        s.composer.close_sent();
+    let _ = s.events.send(Event::Typed { to, text });
+    if s.overlay.occupied() || to == For::Monitor {
+        s.composer.close_sent(s.overlay.room());
     } else if let Some((view, size)) = s.composer.hand_over() {
         s.overlay.adopt(view, size);
         s.composer.release();
@@ -596,7 +678,7 @@ pub fn message_director() {
     // Once the menu has closed and given the keyboard back.
     DispatchQueue::main().exec_async(|| {
         with_screen(|s| {
-            let _ = s.events.send(Event::Key(Command::Compose, Instant::now()));
+            let _ = s.events.send(Event::Message);
         });
     });
 }
@@ -614,7 +696,7 @@ pub fn show_director() {
 }
 
 fn warn(text: String) {
-    eprintln!("huss: {text}");
+    hlog!("{text}");
     show(Status::Message { text, beep: true });
 }
 
@@ -632,6 +714,8 @@ struct Mac {
     monitor: Option<Monitor>,
     monitor_settings: config::Monitor,
     monitor_run: u64,
+    /// Where the folders are that its context may name.
+    folders: config::Commands,
 }
 
 impl Mac {
@@ -669,8 +753,25 @@ impl Stage for Mac {
         self.open_mic(id, false)
     }
 
-    fn compose(&mut self, ask: Option<u64>, draft: Option<String>) {
-        DispatchQueue::main().exec_async(move || with_screen(|s| compose(s, ask, draft)));
+    fn compose(&mut self, to: For, draft: Option<String>) {
+        DispatchQueue::main().exec_async(move || with_screen(|s| compose(s, to, draft)));
+    }
+
+    fn monitoring(&self) -> bool {
+        self.monitor.is_some()
+    }
+
+    fn context(&mut self, text: String) {
+        let Some(monitor) = &self.monitor else {
+            return;
+        };
+        let run = self.monitor_run;
+        monitor.attach(text, &self.folders, move |name, problems| {
+            monitor_update(run, Update::Context(name));
+            for problem in problems {
+                report(problem);
+            }
+        });
     }
 
     fn monitor(&mut self) -> Result<(), Problem> {
@@ -850,6 +951,8 @@ pub fn set_up(events: Sender<Event>, mtm: MainThreadMarker) {
         drafting: false,
         monitor: None,
         monitor_run: 0,
+        hold: None,
+        holds: 0,
         private: Private::No,
         events,
     }));
@@ -939,6 +1042,7 @@ fn watch_accessibility() -> Receiver<()> {
 fn dictate(config: Config, trust: Receiver<()>, events: Sender<Event>, incoming: Receiver<Event>) {
     let input = Input::parse(&config.input_device);
     let monitor_settings = config.monitor.clone();
+    let folders = config.commands.clone();
     let (commands, director) = command::spawn(config.commands.clone(), events.clone());
     let _ = DIRECTOR.set(director.clone());
     sessions::watch(director.clone(), events.clone());
@@ -947,7 +1051,7 @@ fn dictate(config: Config, trust: Receiver<()>, events: Sender<Event>, incoming:
         commands: commands.clone(),
         director,
     }) {
-        eprintln!("huss: {e}");
+        hlog!("{e}");
     }
     let jobs = spawn(config, events.clone());
     microphone::ask();
@@ -972,7 +1076,7 @@ fn dictate(config: Config, trust: Receiver<()>, events: Sender<Event>, incoming:
         warn("macOS refused the key tap. Quit Huss and open it again".into());
         return;
     }
-    eprintln!("huss: ready");
+    hlog!("ready");
     let mut session = Session::new(Mac {
         recording: None,
         input,
@@ -983,6 +1087,7 @@ fn dictate(config: Config, trust: Receiver<()>, events: Sender<Event>, incoming:
         monitor: None,
         monitor_settings,
         monitor_run: 0,
+        folders,
     });
     for event in incoming {
         session.on(event);
@@ -1003,14 +1108,43 @@ pub fn preview(status: Status) {
     show(status);
 }
 
-/// Opens the box to type in with `draft` in it, for question `ask` or the director. In a preview
-/// it leaves the keyboard alone.
-pub fn preview_box(ask: Option<u64>, draft: &str) {
+/// Opens the box to type in with `draft` in it, or with what it held before. In a preview it
+/// leaves the keyboard alone.
+pub fn preview_box(to: For, draft: Option<&str>) {
     with_screen(|s| {
         s.composer.mute = true;
         // An answer's text can only be put there once its box is open.
-        compose(s, ask, Some(draft.to_owned()));
+        compose(s, to, draft.map(str::to_owned));
     });
+}
+
+/// Shows the live monitor in a preview as running, with `context` attached.
+pub fn preview_monitor(view: View, context: Option<Attached>) {
+    with_screen(|s| {
+        s.monitor = Some(view.clone());
+        s.composer
+            .preview_context(context.as_ref().map_or("", |it| &it.name));
+        s.overlay.set_context(context);
+        s.overlay.show(&Status::Monitor(view));
+        sync(s);
+    });
+}
+
+/// Sends what is in the box to type in of a preview. Nobody gets it.
+pub fn preview_send() {
+    with_screen(send_typed);
+}
+
+/// The size of the capsule in a preview now, and of the box to type in on it.
+pub fn preview_sizes() -> Option<[(f64, f64); 2]> {
+    let mut sizes = None;
+    with_screen(|s| {
+        let size = |frame: NSRect| (frame.size.width, frame.size.height);
+        sizes = capsule(s).map(|frame| {
+            [size(frame), s.composer.frame().map_or((0.0, 0.0), size)]
+        });
+    });
+    sizes
 }
 
 /// Closes the box to type in of a preview.

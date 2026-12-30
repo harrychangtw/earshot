@@ -3,6 +3,7 @@
 //! run. Everything that belongs to the capsule reads its place here, so it all moves together.
 //! The place is for the main thread only.
 
+use crate::hlog;
 use crate::motion::{self, Track};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use serde::{Deserialize, Serialize};
@@ -171,7 +172,7 @@ fn save(offset: Offset) {
         std::fs::write(path(), body)
     };
     if let Err(e) = written {
-        eprintln!("huss: could not keep the capsule's place: {e}");
+        hlog!("could not keep the capsule's place: {e}");
     }
 }
 

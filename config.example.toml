@@ -21,20 +21,28 @@ activity_feed = true
 "ghosty" = "Ghostty"
 "kimi k3.1 pro" = "kimi-k3.1-pro"
 
-# The live monitor (tap right Option twice). It sends the transcript of what it hears, and a picture
-# of the screen when an answer needs one, to this model for its answers and its summary. The model has
-# to be quick and to read pictures. url is a server that speaks the Anthropic Messages API and takes
-# the key in key_file as a bearer token; with url empty nothing is sent, and the summary is the
-# plain transcript.
+# The live monitor (tap right Option twice). It sends the transcript of what it hears, the text of
+# the window in front, the context you attach (tap right Shift twice while it runs), and a picture of
+# the screen when an answer needs one, to this model for its
+# answers and its summary. The model has to be quick and to read pictures. url is a server that
+# speaks the Anthropic Messages API and takes the key in key_file as a bearer token; with url empty
+# nothing is sent, and the summary is the plain transcript.
 [monitor]
 model = "deepseek-v4.1-flash-low"
 url = ""
 key_file = "~/.config/huss/key"
+# Before each question, read where you are (the app in front, its window's title, page address,
+# selection and text in view) and send that along, so answers are about what you are looking at. With
+# false only the transcript goes, and a picture when the model asks for one.
+read_window = true
 
 # Inline suggestions in the box to type to the director, off unless turned on. After a short pause
 # in typing, the next few words are asked of a quick model and shown as grey ghost text: Tab or
-# Right arrow takes them, Esc (or typing on) clears them. The model must answer quickly and without
-# thinking; suggestions that fail or take longer than 2 seconds are dropped silently.
+# Right arrow takes them, Esc (or typing on) clears them. The model also gets a short block of
+# where you are (app, window, selection and the text in view, from the last background reading, never
+# waited for), so suggestions can name what is on screen; password fields are never read. The model
+# must answer quickly and without thinking; suggestions that fail or take longer than 2 seconds are
+# dropped silently.
 [autocomplete]
 enabled = false
 model = "deepseek-v4.1-flash-low"
