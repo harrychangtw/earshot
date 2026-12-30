@@ -5,17 +5,20 @@
 //! the work on the first, the voice below it. A command that takes a while opens rows of what the
 //! director does there instead (see [`crate::feed`]). A status or a question or a reply morphs it from whatever size it has. It never
 //! takes focus, and takes the pointer while the pointer is on it, so a drag anywhere on its surface
-//! moves it; rows that wait keep their clicks and long content keeps its scroll.
+//! moves it; rows that wait and a reply's text keep their clicks (the text to select it, which
+//! copies what is selected, and to open links), and long content keeps its scroll.
 //! A downward scroll over an expanded card or the director's rows folds it back, and an upward
-//! scroll over the compact pill opens it again. A question card is never changed by a scroll.
+//! scroll over the compact pill opens it again. A question card is never changed by a vertical
+//! scroll, but a horizontal swipe over a question in a batch moves to the previous or next one.
 //! Main thread only.
 
 use crate::audio;
+use crate::caption::{self, Caption};
 use crate::compose;
-use crate::content::{Content, ROW};
+use crate::content::{self, Content, ROW};
 use crate::feed::{self, Activity, Feed};
 use crate::grip::{self, Drag};
-use crate::monitor::View;
+use crate::monitor::{Attached, View};
 use crate::motion::{self, Line, Track, reduce_motion};
 use crate::place::{self, PANEL};
 use crate::queue::{self, Queue};
@@ -34,7 +37,7 @@ use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep, NSColor, NSEvent, NSEventMask,
     NSEventPhase, NSPanel, NSScreen, NSScrollView, NSStatusWindowLevel, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask,
+    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSTimer};
 use objc2_quartz_core::{CALayer, CATransaction};
@@ -51,8 +54,13 @@ const OUTLINE: f64 = 2.0;
 /// The live monitor's red dot, how far it stands from the capsule's left end, and the room it takes
 /// from the bars.
 const DOT: f64 = 7.0;
-const DOT_LEFT: f64 = 15.0;
-const DOT_ROOM: f64 = 20.0;
+const DOT_LEFT: f64 = content::EDGE;
+const DOT_ROOM: f64 = 28.0;
+/// The room right of those bars. The outermost ones have faded away, so what is seen of them ends
+/// where the text above does.
+const TAIL: f64 = 16.0;
+/// The width of the capsule while the live monitor only listens.
+const WATCH: f64 = motion::FULL + DOT_ROOM + TAIL;
 /// The outline colour, #181818.
 const OUTLINE_RED_GREEN_BLUE: f64 = 24.0 / 255.0;
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
@@ -86,13 +94,58 @@ pub struct Hooks {
     pub mv: grip::Move,
 }
 
-/// What the session is asked to do for a scroll over the pill.
+/// What the session is asked to do for a gesture over the pill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fold {
+pub enum Gesture {
     /// Fold an expanded reply card into its compact line.
     Collapse,
     /// Open a folded reply card back to its full size.
     Expand,
+    /// Go back to the previous question of a batch.
+    Previous,
+    /// Go forward to the next question of a batch, or its submit step.
+    Next,
+}
+
+/// Whether the live monitor has the pill, listening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hears {
+    No,
+    /// With nothing to say but that it does.
+    Quietly,
+    /// With a question or an answer up, which the user may be reading.
+    Answering,
+}
+
+impl Hears {
+    fn of(status: &Status) -> Hears {
+        match status {
+            Status::Monitor(View::Listening | View::Quiet(_)) => Hears::Quietly,
+            Status::Monitor(View::Answering { .. } | View::Answer(_)) => Hears::Answering,
+            _ => Hears::No,
+        }
+    }
+}
+
+/// What the line at the foot says: the question `asked` under an earlier answer, what is attached to
+/// the monitor, or how to attach something while
+/// the pointer is on the pill, which an answer is not disturbed for.
+fn line(
+    hears: Hears,
+    hovered: bool,
+    context: Option<&Attached>,
+    asked: Option<&str>,
+) -> Option<caption::Line> {
+    match (hears, context) {
+        (Hears::No, _) => None,
+        (Hears::Answering, _) if asked.is_some() => {
+            asked.map(|question| caption::Line::Answering(question.to_owned()))
+        }
+        (Hears::Quietly, _) if hovered => Some(caption::Line::Hint {
+            change: context.is_some(),
+        }),
+        (_, context) => context.map(|name| caption::Line::Context(name.clone())),
+    }
 }
 
 /// What the pill is doing right now, and since when.
@@ -177,12 +230,13 @@ define_class!(
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true
         }
-        /// Lets a click on a row that waits through to it, and takes every other click itself.
+        /// Lets a click on a row that waits or on a reply's text through to it, and takes every
+        /// other click itself.
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, at: NSPoint) -> Option<Retained<NSView>> {
             let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: at] };
             match hit {
-                Some(hit) if queue::takes_clicks(&hit) => Some(hit),
+                Some(hit) if queue::takes_clicks(&hit) || content::takes_clicks(&hit) => Some(hit),
                 Some(_) => {
                     let view: &NSView = self;
                     Some(view.retain())
@@ -273,14 +327,24 @@ pub struct Overlay {
     scroll_monitors: Vec<Retained<AnyObject>>,
     /// The session has been asked to fold or open the reply card and has not shown the result
     /// yet.
-    fold_pending: Option<Fold>,
+    fold_pending: Option<Gesture>,
+    /// Horizontal travel of the swipe over a batch question so far.
+    swipe: Swipe,
     /// The director's rows were folded by a downward scroll, until the next command.
     feed_folded: bool,
     /// The capsule's own size, without the room for the box below it.
     body: Cell<NSSize>,
     /// The size of the box to type in, while it is joined to the capsule's foot.
     boxed: Option<NSSize>,
-    /// The room for that box, and the least width it leaves the capsule.
+    /// The live monitor has the pill, what is attached to it, and the least width that needs.
+    hears: Hears,
+    context: Option<Attached>,
+    context_width: f64,
+    /// The question that is being answered while an earlier answer is up.
+    asked: Option<String>,
+    /// The line at the foot that says so, where the box to type in goes when it opens.
+    caption: Caption,
+    /// The room for that box or that line, and the least width the box leaves the capsule.
     foot: Track,
     span: Track,
     /// What the bars and the dash are drawn in: it stands on the box.
@@ -324,6 +388,8 @@ impl Overlay {
         surface.setAutoresizingMask(stretch());
         let queue = Queue::new(hooks.send_now, mtm);
         surface.addSubview(&queue.view);
+        let caption = Caption::new(mtm);
+        surface.addSubview(&caption.view);
         tint.addSubview(&surface);
         let glass = glass
             .layer()
@@ -357,9 +423,15 @@ impl Overlay {
             tokens: None,
             scroll_monitors: Vec::new(),
             fold_pending: None,
+            swipe: Swipe::default(),
             feed_folded: false,
             body: Cell::new(frame.size),
             boxed: None,
+            hears: Hears::No,
+            context: None,
+            context_width: 0.0,
+            asked: None,
+            caption,
             foot: Track::at(0.0),
             span: Track::at(0.0),
             stage,
@@ -395,7 +467,7 @@ impl Overlay {
             (true, true) => compose::GROW,
             (true, false) => motion::MORPH,
         };
-        self.foot.go(size.map_or(0.0, |size| size.height), time);
+        self.fit_foot(time);
         let wide = self.surface_width();
         match size {
             Some(size) => {
@@ -414,19 +486,7 @@ impl Overlay {
         if let Some(content) = self.content.as_mut() {
             content.set_box(size.map(|size| size.width), time > 0.0);
         }
-        if self.waving() {
-            // The bars go on, over the width there is for them now.
-            let to = self.wave_width();
-            let from = self.body.get();
-            if from.width != to {
-                self.waveform.fit(from.width.max(to) - self.lead);
-                self.anim = Anim::Enter {
-                    start: Instant::now(),
-                    from,
-                    to,
-                };
-            }
-        }
+        self.fit_wave();
         if self.staying() {
             self.follow_content();
         } else if up {
@@ -435,10 +495,88 @@ impl Overlay {
         }
     }
 
-    /// The width of a recording with nothing else on show: it spans the box to type in.
+    /// Takes the bars of a recording, when they are all there is, to the width there is for them
+    /// now. They go on meanwhile.
+    fn fit_wave(&mut self) {
+        let (from, to) = (self.body.get(), self.wave_width());
+        if self.waving() && from.width != to {
+            self.anim = Anim::Enter {
+                start: Instant::now(),
+                from,
+                to,
+            };
+        }
+    }
+
+    /// Makes room at the foot for what goes there now: the box to type in, or else the line about
+    /// the monitor's context. One turns into the other without the capsule closing in between.
+    fn fit_foot(&mut self, time: f64) {
+        let line = match self.boxed {
+            Some(_) => None,
+            None => self.line(),
+        };
+        let room = if line.is_some() { caption::ROOM } else { 0.0 };
+        self.caption.say(line, time > 0.0);
+        self.foot
+            .go(self.boxed.map_or(room, |size| size.height), time);
+    }
+
+    /// The room left at the foot once the box to type in is gone.
+    pub fn room(&self) -> f64 {
+        if self.line().is_some() { caption::ROOM } else { 0.0 }
+    }
+
+    fn line(&self) -> Option<caption::Line> {
+        line(
+            self.hears,
+            self.hovered.get(),
+            self.context.as_ref(),
+            self.asked.as_deref(),
+        )
+    }
+
+    /// The size of what is at the foot now, for the box to type in to open from.
+    pub fn at_foot(&self) -> Option<NSSize> {
+        let foot = self.foot.now();
+        (self.staying() && foot > 0.0).then(|| NSSize::new(self.surface_width(), foot))
+    }
+
+    /// The live monitor has been given `name` as its context, or has none.
+    pub fn set_context(&mut self, name: Option<Attached>) {
+        if self.context == name {
+            return;
+        }
+        self.context_width = name
+            .as_ref()
+            .map_or(0.0, |name| caption::width(name, WATCH, self.panel.mtm()));
+        self.context = name;
+        self.refit_foot();
+    }
+
+    /// Changes the line at the foot in the capsule as it is on show.
+    fn refit_foot(&mut self) {
+        let up = self.staying();
+        self.fit_foot(if up && !reduce_motion() { motion::MORPH } else { 0.0 });
+        if up {
+            self.fit_wave();
+            self.follow_content();
+        }
+    }
+
+    /// The least width of what is on show, for what is at its foot. A hint takes no more than the
+    /// name in whose place it is, so the capsule never slips away from under the pointer.
+    fn least(&self) -> f64 {
+        match self.boxed {
+            Some(size) => size.width,
+            None if self.hears != Hears::No => self.context_width,
+            None => 0.0,
+        }
+    }
+
+    /// The width of a recording with nothing else on show: it spans what is at the foot.
     fn wave_width(&self) -> f64 {
-        let own = motion::FULL + if self.watching { DOT_ROOM } else { 0.0 };
-        self.boxed.map_or(own, |size| size.width.max(own))
+        let own = if self.watching { WATCH } else { motion::FULL };
+        self.least().max(own)
     }
 
     /// Whether a dictation is on show here.
@@ -468,9 +606,8 @@ impl Overlay {
     /// The size content `content` takes on show: its own, widened to the box when one is joined
     /// to it, without what the box covers.
     fn target(&self, content: &Content) -> NSSize {
-        let least = self.boxed.map_or(0.0, |size| size.width);
         NSSize::new(
-            content.size.width.max(least),
+            content.size.width.max(self.least()),
             content.size.height - content.trim(),
         )
     }
@@ -522,6 +659,9 @@ impl Overlay {
     pub fn set_hovered(&mut self, on: bool) {
         if self.hovered.replace(on) != on {
             self.sync_mouse();
+            if self.hears != Hears::No {
+                self.refit_foot();
+            }
         }
     }
 
@@ -553,6 +693,8 @@ impl Overlay {
         self.resize = None;
         self.dash = None;
         self.boxed = None;
+        self.hears = Hears::No;
+        self.caption.clear();
         self.foot = Track::at(0.0);
         self.span = Track::at(0.0);
         let content = Content::sent(view, size);
@@ -637,7 +779,23 @@ impl Overlay {
     /// Shows `status`. A message leaves by itself.
     pub fn show(&mut self, status: &Status) {
         self.fold_pending = None;
+        // One that only leaves takes its line along as it is.
+        if *status != Status::Idle || self.boxed.is_some() {
+            self.hears = Hears::of(status);
+            self.asked = match status {
+                Status::Monitor(View::Answering {
+                    question,
+                    answer: Some(_),
+                }) => Some(question.clone()),
+                _ => None,
+            };
+            let up = self.panel.isVisible() && !reduce_motion();
+            self.fit_foot(if up { motion::MORPH } else { 0.0 });
+        }
         self.change(status);
+        if self.foot.moving() && self.panel.isVisible() {
+            self.start_motion_timer();
+        }
         self.time_reply(status);
         self.sync_mouse();
         self.sync_scroll_monitor();
@@ -672,13 +830,30 @@ impl Overlay {
             && self.content.as_ref().is_some_and(Content::working)
     }
 
-    /// Takes in a scroll by `(dx, dy)` with the pointer at `at` on the screen. Returns what the
-    /// session should do with the reply card. A long reply that can still scroll keeps a downward
+    /// Whether the pill holds a question in a batch that Left/Right or a swipe can move through.
+    fn steppable(&self) -> bool {
+        self.staying() && self.content.as_ref().is_some_and(Content::steppable)
+    }
+
+    /// Takes in a gesture by `(dx, dy)` with the pointer at `at` on the screen. Returns what the
+    /// session should do with the card. A long reply that can still scroll keeps a downward
     /// scroll for itself until it reaches its top; the director's rows fold and open right here.
-    /// A question card is never folded or dismissed.
-    pub fn scrolled(&mut self, at: (f64, f64), dx: f64, dy: f64) -> Option<Fold> {
+    /// On a question card, a horizontal swipe moves to the previous or next question of a batch;
+    /// a vertical scroll never folds or dismisses it.
+    pub fn scrolled(&mut self, at: (f64, f64), dx: f64, dy: f64) -> Option<Gesture> {
         if self.fold_pending.is_some() || !holds(self.body_frame(), at) {
             return None;
+        }
+        if self.steppable() {
+            if let Some(forward) = self.swipe.step(dx, dy, Instant::now()) {
+                return Some(if forward {
+                    Gesture::Next
+                } else {
+                    Gesture::Previous
+                });
+            }
+        } else if self.swipe.traveling() {
+            self.swipe = Swipe::default();
         }
         if scrolls_down(dx, dy) {
             if !self.collapsible() {
@@ -696,9 +871,9 @@ impl Overlay {
                 self.sync_scroll_monitor();
                 return None;
             }
-            self.fold_pending = Some(Fold::Collapse);
+            self.fold_pending = Some(Gesture::Collapse);
             self.sync_scroll_monitor();
-            return Some(Fold::Collapse);
+            return Some(Gesture::Collapse);
         }
         if !scrolls_up(dx, dy) {
             return None;
@@ -714,19 +889,21 @@ impl Overlay {
         if !self.expandable() {
             return None;
         }
-        self.fold_pending = Some(Fold::Expand);
+        self.fold_pending = Some(Gesture::Expand);
         self.sync_scroll_monitor();
-        Some(Fold::Expand)
+        Some(Gesture::Expand)
     }
 
-    /// Keeps the scroll monitors running only while something can be folded or opened.
+    /// Keeps the scroll monitors running only while something can be folded, opened or moved
+    /// through.
     fn sync_scroll_monitor(&mut self) {
         let want = self.fold_pending.is_none()
-            && (self.collapsible() || self.expandable() || self.rows_folded());
+            && (self.collapsible() || self.expandable() || self.rows_folded() || self.steppable());
         if want && self.scroll_monitors.is_empty() {
             self.start_scroll_monitors();
         } else if !want && !self.scroll_monitors.is_empty() {
             self.stop_scroll_monitors();
+            self.swipe = Swipe::default();
         }
     }
 
@@ -794,7 +971,7 @@ impl Overlay {
         let watched = self.watching;
         self.watching = matches!(
             status,
-            Status::Monitor(View::Listening | View::Answer(_))
+            Status::Monitor(View::Listening | View::Answering { .. } | View::Answer(_))
         );
         match status {
             Status::Idle => {
@@ -856,10 +1033,9 @@ impl Overlay {
                     from.width = to;
                 }
                 let lead = if self.watching { DOT_ROOM } else { 0.0 };
-                if self.bars_live() {
-                    self.waveform.fit(to - lead);
-                } else {
-                    self.waveform.clear(to - lead);
+                // Those there are go on, and follow the width as it changes.
+                if !self.bars_live() {
+                    self.waveform.clear(to - if self.watching { DOT_ROOM + TAIL } else { 0.0 });
                     self.show_waveform();
                 }
                 self.set_lead(lead);
@@ -923,16 +1099,21 @@ impl Overlay {
                 let _ = DispatchQueue::main().after(when, move || expire(shown));
             }
             Status::Monitor(view) => {
+                // An answer that stays, or one question after another, goes on in its place.
+                let mtm = self.panel.mtm();
+                if self.staying() && self.content.as_mut().is_some_and(|c| c.rehear(view, mtm)) {
+                    self.follow_content();
+                    self.start_timer();
+                    return;
+                }
                 let content = Content::monitor(view, self.panel.mtm());
                 let live = watched && self.bars_live();
                 self.present(content);
                 if self.watching {
                     // The bars there are go on; they are not a new recording.
-                    let to = self.content_width() - DOT_ROOM;
+                    let to = self.content_width() - DOT_ROOM - TAIL;
                     self.waveform.set_command(false);
-                    if live {
-                        self.waveform.fit(to);
-                    } else {
+                    if !live {
                         self.waveform.clear(to);
                         self.show_waveform();
                     }
@@ -1229,6 +1410,12 @@ impl Overlay {
         self.set_lead(0.0);
     }
 
+    /// How much of a capsule `width` wide the bars have.
+    fn for_bars(&self, width: f64) -> f64 {
+        let tail = if self.lead > 0.0 { TAIL } else { 0.0 };
+        (width - self.lead - tail).max(0.0)
+    }
+
     /// Makes room for the monitor's dot left of the bars, or takes the dot away with 0.
     fn set_lead(&mut self, lead: f64) {
         self.lead = lead;
@@ -1304,6 +1491,7 @@ impl Overlay {
             self.fade_outgoing(start.elapsed().as_secs_f64());
         }
         let mut moving = self.foot.moving() || self.span.moving() || place::moving();
+        moving |= self.caption.tick();
         if self.boxed.is_none() && !self.span.moving() && self.span.end() > 0.0 {
             // Without the box the capsule goes on to its own width.
             let width = self.body.get().width;
@@ -1352,12 +1540,14 @@ impl Overlay {
                 let width = snap(motion::enter_width(t, from.width, to));
                 self.place(width, motion::enter_height_from(t, from.height));
                 let reveal = motion::enter_reveal(self.revealed.elapsed().as_secs_f64());
+                // The newest bars stay at the edge, as it moves.
+                self.waveform.fit(self.for_bars(width));
                 self.waveform.frame(
-                    (width - self.lead).max(0.0).min(self.waveform.reach()),
+                    self.for_bars(width).min(self.waveform.reach()),
                     reveal,
                     true,
                 );
-                self.waveform.centre_on((width + self.lead) / 2.0);
+                self.waveform.centre_on(self.lead + self.for_bars(width) / 2.0);
                 motion::set_alpha(&self.dot, reveal);
                 if t >= motion::ENTER {
                     self.anim = Anim::Still;
@@ -1386,25 +1576,25 @@ impl Overlay {
                     // The bars of a recording that just ended leave with the old content.
                     let listening = content.listening();
                     let alpha = if listening {
+                        // The newest bars stay at the edge, as it moves.
+                        self.waveform.fit(self.for_bars(width));
                         motion::enter_reveal(self.revealed.elapsed().as_secs_f64())
                     } else {
                         motion::leaving_alpha(t)
                     };
                     let alpha = if content.voice() == Some(true) {
-                        // The newest bars stay at the edge while the pill widens, and none shows
-                        // before the line of work has made room.
-                        self.waveform.fit(width);
+                        // None shows before the line of work has made room.
                         alpha * motion::row_reveal((height - HEIGHT) / ROW)
                     } else {
                         alpha
                     };
                     self.waveform
                         .frame(
-                            (width - self.lead).max(0.0).min(self.waveform.reach()),
+                            self.for_bars(width).min(self.waveform.reach()),
                             alpha,
                             listening,
                         );
-                    self.waveform.centre_on((width + self.lead) / 2.0);
+                    self.waveform.centre_on(self.lead + self.for_bars(width) / 2.0);
                     motion::set_alpha(&self.dot, alpha);
                     if !listening && alpha <= 0.0 {
                         self.hide_waveform();
@@ -1589,6 +1779,11 @@ impl Overlay {
         self.restore_capsule();
         self.hide_waveform();
         self.waveform.clear(motion::FULL);
+        self.hears = Hears::No;
+        self.caption.clear();
+        if self.boxed.is_none() {
+            self.foot = Track::at(0.0);
+        }
         self.place(motion::FULL, HEIGHT);
         self.sync_scroll_monitor();
     }
@@ -1735,9 +1930,12 @@ impl Overlay {
     /// Sizes the capsule and puts it in its place on the main screen, the one with the keyboard
     /// focus, with room for the box below it. What it holds keeps to its middle.
     fn place(&self, width: f64, height: f64) {
-        let body = NSSize::new(snap(width), height.round());
+        // Rounded together, so the top edge does not tremble while one grows and the other shrinks.
+        let foot = self.foot.now();
+        let whole = (height + foot).round();
+        let foot = foot.round();
+        let body = NSSize::new(snap(width), whole - foot);
         self.body.set(body);
-        let foot = self.foot.now().round();
         let wide = self.surface_width();
         let size = NSSize::new(wide, (body.height + foot + place::crown()).max(1.0));
         let frame = match NSScreen::mainScreen(self.panel.mtm()) {
@@ -1752,6 +1950,7 @@ impl Overlay {
         for content in self.content.iter().chain(&self.outgoing) {
             content.centre(NSSize::new(wide, body.height), foot);
         }
+        self.caption.fit(wide);
     }
 }
 
@@ -1825,6 +2024,8 @@ pub(crate) fn float(panel: &NSPanel, above: isize) {
     panel.setIgnoresMouseEvents(true);
     panel.setHidesOnDeactivate(false);
     panel.setSharingType(sharing());
+    // Huss moves them itself. The system would blur one away on its own over that.
+    panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
     panel.setAppearance(
         NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
     );
@@ -1875,6 +2076,56 @@ pub(crate) fn snap(width: f64) -> f64 {
 /// The least downward scroll that counts as a gesture, so a resting trackpad's faint jitter does
 /// not fold a card. One click of a mouse wheel is a whole line.
 const SCROLL_STEP: f64 = 0.5;
+/// The horizontal travel that adds up to one swipe between questions, in points.
+const SWIPE_STEP: f64 = 24.0;
+/// How long the rest of one swipe's events still belong to it, after a step was taken.
+const SWIPE_REST: Duration = Duration::from_millis(350);
+
+/// Turns the stream of horizontal scroll deltas of a trackpad swipe into one step. The travel
+/// adds up until it reaches [`SWIPE_STEP`]; the rest of that gesture is then ignored, and the
+/// next swipe counts once the deltas have rested for [`SWIPE_REST`].
+#[derive(Debug, Default)]
+struct Swipe {
+    travel: f64,
+    fired: Option<Instant>,
+}
+
+impl Swipe {
+    /// Whether a swipe is under way without having reached a step yet.
+    fn traveling(&self) -> bool {
+        self.travel != 0.0
+    }
+
+    /// Takes `(dx, dy)` at `now`. Returns `Some(true)` for a swipe left (forward), `Some(false)`
+    /// for a swipe right (back), and `None` while the gesture has not travelled far enough.
+    fn step(&mut self, dx: f64, dy: f64, now: Instant) -> Option<bool> {
+        if dx.abs() < SCROLL_STEP || dx.abs() <= dy.abs() {
+            return None;
+        }
+        if let Some(at) = self.fired {
+            if now.duration_since(at) < SWIPE_REST {
+                // Still the same gesture: keep resting even if the fingers go on moving.
+                self.fired = Some(now);
+                return None;
+            }
+            self.fired = None;
+            self.travel = 0.0;
+        }
+        if self.travel * dx < 0.0 {
+            self.travel = 0.0;
+        }
+        self.travel += dx;
+        if self.travel.abs() < SWIPE_STEP {
+            return None;
+        }
+        // AppKit's inverted deltas under natural scrolling are positive for a swipe left, which
+        // moves forward, as they are positive downward for a downward scroll.
+        let forward = self.travel > 0.0;
+        self.travel = 0.0;
+        self.fired = Some(now);
+        Some(forward)
+    }
+}
 
 /// Whether scroll deltas `(dx, dy)` are a downward vertical scroll: mostly down, and far enough to
 /// be a gesture. AppKit's inverted deltas are positive downward, so two fingers pulled down on the
@@ -1918,6 +2169,34 @@ fn outline(view: &NSView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_line_at_the_foot_is_the_context_and_a_hint_under_the_pointer() {
+        let earshot = Attached {
+            kind: crate::monitor::Kind::Folder,
+            name: "earshot".into(),
+        };
+        let name = || Some(caption::Line::Context(earshot.clone()));
+        let hint = |change| Some(caption::Line::Hint { change });
+        let context = Some(&earshot);
+        let line = |hears, hovered, context| super::line(hears, hovered, context, None);
+        assert_eq!(line(Hears::Quietly, false, None), None);
+        assert_eq!(line(Hears::Quietly, true, None), hint(false));
+        assert_eq!(line(Hears::Quietly, false, context), name());
+        assert_eq!(line(Hears::Quietly, true, context), hint(true));
+        // An answer that is being read stays as it is.
+        assert_eq!(line(Hears::Answering, true, None), None);
+        assert_eq!(line(Hears::Answering, true, context), name());
+        // The next question shows below it, before the context.
+        assert_eq!(
+            super::line(Hears::Answering, true, context, Some("Why?")),
+            Some(caption::Line::Answering("Why?".into()))
+        );
+        // Without the monitor, or once it only sums up, there is no line.
+        for status in [Status::Listening, Status::Monitor(View::Busy("…".into()))] {
+            assert_eq!(line(Hears::of(&status), true, context), None);
+        }
+    }
     use crate::content::PADDING;
 
     #[test]
@@ -1958,6 +2237,49 @@ mod tests {
         for (dx, dy) in [(0.0, 2.0), (0.0, -2.0), (3.0, 0.0)] {
             assert!(!(scrolls_down(dx, dy) && scrolls_up(dx, dy)));
         }
+    }
+
+    #[test]
+    fn a_swipe_left_moves_forward_once_and_a_swipe_right_back() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut swipe = Swipe::default();
+        // A trackpad swipe arrives in many small deltas, which add up until they reach a step.
+        for ms in [0, 10, 20] {
+            assert_eq!(swipe.step(6.0, 0.2, at(ms)), None);
+        }
+        assert!(swipe.traveling());
+        // A swipe left (positive) reaches the step and moves forward.
+        assert_eq!(swipe.step(8.0, 0.0, at(30)), Some(true));
+        assert!(!swipe.traveling());
+        // The rest of that same gesture does not step again, however long it goes on.
+        for ms in [40, 100, 200, 300] {
+            assert_eq!(swipe.step(20.0, 0.0, at(ms)), None);
+        }
+        // Once the deltas rest, a swipe right (negative) goes back.
+        for (ms, expected) in [(700, None), (710, None), (720, Some(false))] {
+            assert_eq!(swipe.step(-10.0, 0.0, at(ms)), expected, "at {ms}ms");
+        }
+    }
+
+    #[test]
+    fn a_vertical_scroll_and_tiny_horizontal_jitter_are_not_swipes() {
+        let start = Instant::now();
+        let mut swipe = Swipe::default();
+        // Sideways-dominant only: a vertical scroll never counts.
+        for (dx, dy) in [(10.0, 40.0), (40.0, -40.0), (0.0, 10.0)] {
+            assert_eq!(swipe.step(dx, dy, start), None);
+        }
+        // Faint horizontal jitter below one scroll step never adds up.
+        for ms in 0..50 {
+            assert_eq!(swipe.step(0.1, 0.0, start + Duration::from_millis(ms)), None);
+        }
+        assert!(!swipe.traveling());
+        // Reversing before reaching a step clears the travel.
+        assert_eq!(swipe.step(12.0, 0.0, start), None);
+        assert_eq!(swipe.step(-12.0, 0.0, start), None);
+        assert_eq!(swipe.travel, -12.0);
+        assert_eq!(swipe.step(-12.0, 0.0, start), Some(false));
     }
 
     #[test]

@@ -1,15 +1,16 @@
 //! The voice-command director: one interactive Claude session in a tmux window of its own. Each
 //! command is typed into it, so it remembers the ones before, and the user can open the window,
 //! read everything and type there too. A command spoken while another is under way is typed at once:
-//! Claude queues it, and takes it up at its next step or as its next turn. It starts afresh once it has been quiet for [`REST`].
+//! Claude queues it, and takes it up at its next step or as its next turn. Only then does it stop
+//! showing as queued. The session starts afresh once it has been quiet for [`REST`].
 //!
 //! Claude tells Huss what it is doing through its hooks, which run `huss hook` (see `ipc`).
 
 use crate::command::{
-    LAUNCH_TIMEOUT, Request, augmented_path, clip, ghostty_running, launch_ghostty, one_line,
-    resolve_program, shell_quote, tmux_path_env, tmux_session_exists, tmux_session_name,
+    LAUNCH_TIMEOUT, Request, augmented_path, clip, ghostty_running, launch_ghostty, one_line,    resolve_program, shell_quote, tmux_path_env, tmux_session_exists, tmux_session_name,
     tool_status, wait_quiet,
 };
+use crate::hlog;
 use crate::config::Commands;
 use crate::feed::{self, Activity};
 use crate::operator::Operator;
@@ -69,6 +70,8 @@ const TAIL: u64 = 256 * 1024;
 /// defaults are `ctrl+x ctrl+s` and `ctrl+enter`; these two asks for no Enter, which would pick an
 /// answer if a question is showing.
 const SEND_NOW_KEYS: [&str; 2] = ["C-x", "C-s"];
+/// Why a queued command is not sent when the user took it out of Claude's queue.
+const TAKEN_BACK: &str = "it was taken back in the director's window";
 /// What DeepSeek writes around a tool call. In a reply it is a call that Claude did not recognise.
 const RAW_CALL: &str = "｜DSML｜";
 /// Goes before a command that is sent again after such an answer. Without it the model takes the
@@ -201,8 +204,38 @@ trait Pane {
 struct Next {
     request: Request,
     prompt: String,
-    /// It has been typed into the session, where Claude queues it.
+    /// It has been typed into the session, where Claude queues it. That is not to say that Claude
+    /// has it: until `taken`, it waits there.
     typed: bool,
+    /// Claude has taken it from its queue into the turn under way.
+    taken: bool,
+}
+
+impl Next {
+    fn message(&self) -> String {
+        queued_message(self.request.id, &self.request.text)
+    }
+
+    /// Whether it waits in Claude's own queue.
+    fn waits_in_claude(&self) -> bool {
+        self.typed && !self.taken
+    }
+}
+
+/// Where a queued message is, by the session's transcript. No hook says it: `UserPromptSubmit`
+/// comes when a message goes into Claude's queue, and nothing when it leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Nowhere: it has not got to Claude, or not yet.
+    Missing,
+    /// In Claude's queue.
+    Queued,
+    /// In the turn that was under way when it was typed.
+    Joined,
+    /// In a turn of its own, or one it shares with the others that waited.
+    Turn,
+    /// Taken out of the queue in the window, back into the input line.
+    TakenBack,
 }
 
 /// The sessions the director started for one user request, so their notices can be followed
@@ -267,6 +300,11 @@ struct Run {
     waiting: bool,
     /// Claude has accepted it.
     accepted: bool,
+    /// Claude is at work on it. Not so for a queued command whose turn it is, until the transcript
+    /// shows that Claude took it from its queue.
+    taken: bool,
+    /// The end of a turn that came before that was seen.
+    held: Option<Value>,
     /// It was sent a second time.
     repeated: bool,
     /// An action was carried out for it.
@@ -315,6 +353,8 @@ impl Run {
             fresh: false,
             waiting: false,
             accepted: false,
+            taken: true,
+            held: None,
             repeated: false,
             acted: false,
             along: Vec::new(),
@@ -528,8 +568,8 @@ impl<P: Pane> Director<P> {
         }
         self.notes_blocked = None;
         let Some(prompt) = prompt else {
-            eprintln!(
-                "huss: no instructions for the director; {} session notices dropped",
+            hlog!(
+                "no instructions for the director; {} session notices dropped",
                 self.notes.len()
             );
             self.notes.clear();
@@ -546,10 +586,10 @@ impl<P: Pane> Director<P> {
     /// The user clicked the dot of a queued command. Send it now if it is already in Claude's
     /// queue; otherwise ask as soon as typing it has put it there.
     fn send_now(&mut self) {
-        if self.run.is_none() || self.queue.is_empty() {
+        let Some(run) = self.run.as_ref() else {
             return;
-        }
-        if self.queue.iter().any(|next| next.typed) {
+        };
+        if !run.taken || self.queue.iter().any(Next::waits_in_claude) {
             self.pane.send_now();
         }
         if self.queue.iter().any(|next| !next.typed) {
@@ -581,6 +621,7 @@ impl<P: Pane> Director<P> {
                 request,
                 prompt,
                 typed: false,
+                taken: false,
             });
             self.type_queued();
         }
@@ -589,13 +630,6 @@ impl<P: Pane> Director<P> {
     /// Sends a command to the session, which has nothing else to do.
     fn begin(&mut self, request: Request, prompt: String, now: Instant) {
         let run = Run::new(request, prompt, now);
-        if self.dotted.contains(&run.id) && !self.answered.contains(&run.id) {
-            let _ = self.events.send(Event::CommandDot {
-                id: run.id,
-                state: DotState::Working,
-                line: format!("Working on: {}", one_line(&run.text)),
-            });
-        }
         let rested = self
             .used
             .is_none_or(|used| now.saturating_duration_since(used) >= REST);
@@ -608,32 +642,114 @@ impl<P: Pane> Director<P> {
         }
     }
 
+    /// Claude has command `id` now: if it was queued, it no longer shows as waiting.
+    fn tell_taken(&self, id: u64, text: &str) {
+        if self.dotted.contains(&id) && !self.answered.contains(&id) {
+            let _ = self.events.send(Event::CommandDot {
+                id,
+                state: DotState::Working,
+                line: format!("Working on: {}", one_line(text)),
+            });
+        }
+    }
+
     /// Types the waiting commands into the session once Claude is at work on the one before. In a
-    /// question on its screen the Enter would pick an answer, so they wait for that to go.
+    /// question on its screen the Enter would pick an answer, so they wait for that to go. They
+    /// still show as queued: [`Director::follow`] sees when Claude takes them.
     fn type_queued(&mut self) {
-        if !self.run.as_ref().is_some_and(|run| run.accepted)
+        if !self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.accepted && run.taken)
             || self.queue.iter().all(|next| next.typed)
             || self.pane.screen().is_some_and(|screen| asks(&screen))
         {
             return;
         }
-        let events = self.events.clone();
         let mut typed = false;
         for next in self.queue.iter_mut().filter(|next| !next.typed) {
             // One that fails is tried again; a window that is gone ends them all.
-            let text = queued_message(next.request.id, &next.request.text);
-            next.typed = self.pane.send(&text).is_ok();
-            if next.typed {
-                let _ = events.send(Event::CommandDot {
-                    id: next.request.id,
-                    state: DotState::Working,
-                    line: format!("Working on: {}", one_line(&next.request.text)),
-                });
-            }
+            next.typed = self.pane.send(&next.message()).is_ok();
             typed |= next.typed;
         }
         if typed && std::mem::take(&mut self.force_now) {
             self.pane.send_now();
+        }
+    }
+
+    /// Looks in the transcript for the queued commands that Claude has taken since.
+    fn follow(&mut self, now: Instant) {
+        let Some(run) = self.run.as_mut().filter(|run| run.accepted) else {
+            return;
+        };
+        // Without a transcript there is no knowing: the end of the turn settles them.
+        let path = run.transcript.as_ref().map(|(path, _)| path.clone());
+        let place = |text: &str| path.as_deref().and_then(|path| place_of(path, text));
+        if run.taken {
+            let mut taken = Vec::new();
+            for next in self.queue.iter_mut().filter(|next| next.waits_in_claude()) {
+                if place(&next.message()) == Some(Place::Joined) {
+                    next.taken = true;
+                    taken.push((next.request.id, next.request.text.clone()));
+                }
+            }
+            for (id, text) in taken {
+                self.tell_taken(id, &text);
+            }
+            return;
+        }
+        match place(&run.text) {
+            None | Some(Place::Joined | Place::Turn) => {
+                run.taken = true;
+                // Claude takes all that waits up together.
+                let (along, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue)
+                    .into_iter()
+                    .partition(|next| {
+                        next.waits_in_claude()
+                            && matches!(place(&next.message()), None | Some(Place::Turn))
+                    });
+                self.queue = rest.into();
+                let mut taken = vec![(run.id, untagged(run.id, &run.text).to_owned())];
+                for next in along {
+                    run.last = next.message();
+                    run.along.push(next.request.id);
+                    taken.push((next.request.id, next.request.text));
+                }
+                // Its turn may have ended before it was seen to begin.
+                let held = run.held.take().filter(|event| {
+                    path.as_deref()
+                        .and_then(|path| prompt_of(path, &run.last))
+                        .is_some_and(|prompt| event["prompt_id"] == *prompt)
+                });
+                for (id, text) in taken {
+                    self.tell_taken(id, &text);
+                }
+                if let Some(event) = held {
+                    self.hook(&event, now);
+                }
+            }
+            Some(Place::Queued) => {}
+            Some(Place::TakenBack) => {
+                self.end(Err(Problem::Command(TAKEN_BACK.into())), "");
+                self.go_on(path, now);
+            }
+            Some(Place::Missing) => {
+                // The window lost it, so it is sent again, unless a question there would take the
+                // Enter for its answer.
+                if now.saturating_duration_since(run.sent) < ACCEPT
+                    || self.pane.screen().is_some_and(|screen| asks(&screen))
+                {
+                    return;
+                }
+                if let Some(run) = self.run.take() {
+                    let request = Request {
+                        id: run.id,
+                        text: untagged(run.id, &run.text).to_owned(),
+                        released: run.released,
+                    };
+                    self.begin(request, run.prompt, now);
+                }
+            }
         }
     }
 
@@ -657,10 +773,20 @@ impl<P: Pane> Director<P> {
         if self.used.is_some() {
             self.used = Some(now);
         }
+        if self.run.as_ref().is_some_and(|run| !run.taken) {
+            self.follow(now);
+        }
         let Some(run) = self.run.as_mut() else {
             return;
         };
         run.moved = now;
+        if !run.taken {
+            // Of another turn, unless the transcript is late to tell.
+            if matches!(field("hook_event_name"), Some("Stop" | "StopFailure")) {
+                run.held = Some(event.clone());
+            }
+            return;
+        }
         match field("hook_event_name") {
             Some(READY) if run.waiting => {
                 run.waiting = false;
@@ -673,6 +799,8 @@ impl<P: Pane> Director<P> {
                 run.transcript = field("transcript_path")
                     .zip(field("prompt_id"))
                     .map(|(path, prompt)| (path.into(), prompt.to_owned()));
+                let (id, text) = (run.id, run.text.clone());
+                self.tell_taken(id, &text);
                 self.type_queued();
             }
             // The end of whatever came before this command.
@@ -769,6 +897,7 @@ impl<P: Pane> Director<P> {
             } else {
                 self.type_queued();
                 self.look(now);
+                self.follow(now);
             }
             return;
         }
@@ -851,9 +980,13 @@ impl<P: Pane> Director<P> {
 
     /// Stops the session, and drops the queued commands with what it does.
     fn halt(&mut self, why: &str) {
-        if self.run.as_ref().is_some_and(|run| run.accepted) {
-            let queued = self.queue.iter().filter(|next| next.typed).count();
-            self.pane.interrupt(queued);
+        if let Some(run) = self.run.as_ref().filter(|run| run.accepted) {
+            let queued = self
+                .queue
+                .iter()
+                .filter(|next| next.waits_in_claude())
+                .count();
+            self.pane.interrupt(queued + usize::from(!run.taken));
         } else {
             // It may still be starting, and would go on to carry the command out.
             self.pane.stop();
@@ -861,7 +994,11 @@ impl<P: Pane> Director<P> {
         }
         self.force_now = false;
         for next in std::mem::take(&mut self.queue) {
-            self.drop_dot(next.request.id, why);
+            if next.taken {
+                self.drop_dot(next.request.id, why);
+            } else {
+                self.drop_dot(next.request.id, &unsent(why));
+            }
             self.done(next.request.id, Ok(Finished::Acted));
         }
     }
@@ -875,42 +1012,69 @@ impl<P: Pane> Director<P> {
         self.end(Err(Problem::Command(why)), "");
     }
 
-    /// The turn is over. What was queued and did not go into it is the next one: Claude takes all
-    /// of that up together, by itself.
+    /// The turn is over, and with it the queued commands that went into it.
     fn finish(&mut self, outcome: Result<Finished, Problem>, reply: &str, now: Instant) {
-        let transcript = self.run.as_ref().and_then(|run| run.transcript.clone());
-        let (typed, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue)
+        let path = self
+            .run
+            .as_ref()
+            .and_then(|run| run.transcript.as_ref())
+            .map(|(path, _)| path.clone());
+        let (joined, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue)
             .into_iter()
-            .partition(|next| next.typed);
-        let (joined, next): (Vec<_>, Vec<_>) = typed.into_iter().partition(|next| {
-            let text = queued_message(next.request.id, &next.request.text);
-            transcript
-                .as_ref()
-                .is_some_and(|(path, prompt)| joined_turn(path, prompt, &text))
-        });
-        self.queue = held.into();
-        if self.queue.is_empty() {
-            self.force_now = false;
-        }
+            .partition(|next| {
+                next.taken
+                    || next.typed
+                        && path
+                            .as_deref()
+                            .and_then(|path| place_of(path, &next.message()))
+                            == Some(Place::Joined)
+            });
+        self.queue = rest.into();
         for next in joined {
             self.settle_dot(next.request.id, &outcome, reply);
             self.done(next.request.id, Ok(Finished::Acted));
         }
         self.end(outcome, reply);
+        self.go_on(path, now);
+    }
 
-        let mut next = next.into_iter();
-        if let Some(first) = next.next() {
-            let id = first.request.id;
-            let text = queued_message(id, &first.request.text);
-            let mut run = Run::make(id, text, first.prompt, first.request.released, now);
+    /// Goes on to what waits. The commands in Claude's queue are next: Claude takes all of them up
+    /// together, by itself, and they are under way once the transcript at `path` shows that.
+    fn go_on(&mut self, path: Option<PathBuf>, now: Instant) {
+        let (back, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.queue)
+                .into_iter()
+                .partition(|next| {
+                    next.typed
+                        && path
+                            .as_deref()
+                            .and_then(|path| place_of(path, &next.message()))
+                            == Some(Place::TakenBack)
+                });
+        self.queue = rest.into();
+        for next in back {
+            self.drop_dot(next.request.id, &unsent(TAKEN_BACK));
+            self.done(next.request.id, Ok(Finished::Acted));
+        }
+        if self.queue.iter().all(|next| next.typed) {
+            self.force_now = false;
+        }
+        let typed = self.queue.iter().position(|next| next.typed);
+        if let Some(first) = typed.and_then(|at| self.queue.remove(at)) {
+            let text = first.message();
+            let mut run = Run::make(
+                first.request.id,
+                text,
+                first.prompt,
+                first.request.released,
+                now,
+            );
             run.accepted = true;
-            run.transcript = transcript.map(|(path, _)| (path, String::new()));
-            for other in next {
-                run.last = queued_message(other.request.id, &other.request.text);
-                run.along.push(other.request.id);
-            }
+            run.taken = false;
+            run.transcript = path.map(|path| (path, String::new()));
             self.current.store(run.id, Ordering::SeqCst);
             self.run = Some(run);
+            self.follow(now);
         } else if let Some(first) = self.queue.pop_front() {
             self.begin(first.request, first.prompt, now);
         } else if !self.notes.is_empty() {
@@ -925,11 +1089,21 @@ impl<P: Pane> Director<P> {
         };
         self.current.store(0, Ordering::SeqCst);
         if run.id != WAKE {
-            eprintln!(
-                "huss: command {} {} ms after release",
+            hlog!(
+                "command {} {} ms after release",
                 if outcome.is_ok() { "done" } else { "failed" },
                 run.released.elapsed().as_millis()
             );
+        }
+        if !(run.taken && (run.accepted || run.repeated)) {
+            // Claude never had it, however this ended.
+            let why = match &outcome {
+                Err(Problem::Command(why)) => why.clone(),
+                Err(problem) => problem.message(),
+                Ok(Finished::Nothing(note)) => note.clone(),
+                Ok(_) => "Stopped".into(),
+            };
+            self.drop_dot(run.id, &unsent(&why));
         }
         for id in run.along.iter().copied() {
             self.settle_dot(id, &outcome, reply);
@@ -1034,6 +1208,21 @@ fn queued_message(id: u64, text: &str) -> String {
     format!("{} [command {id}]", message(text))
 }
 
+/// `text` without the tag of command `id`.
+fn untagged(id: u64, text: &str) -> &str {
+    text.strip_suffix(&format!(" [command {id}]"))
+        .unwrap_or(text)
+}
+
+/// What the dot of a queued command says that Claude never got, because of `why`.
+fn unsent(why: &str) -> String {
+    if why == "Stopped" {
+        why.to_owned()
+    } else {
+        format!("Not sent: {why}")
+    }
+}
+
 /// The end of the transcript at `path`.
 fn tail(path: &Path) -> String {
     let read = || -> std::io::Result<Vec<u8>> {
@@ -1064,55 +1253,51 @@ fn interrupted((path, prompt): &(PathBuf, String)) -> bool {
     })
 }
 
-/// Whether the transcript in `log` says that the queued message `text` went into the turn under
-/// way. One that waits for the next turn is noted as `dequeue` instead, without its text.
-fn joined(log: &str, text: &str) -> bool {
-    log.lines()
-        .filter(|line| line.contains("queue-operation"))
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .any(|entry| entry["operation"] == "remove" && entry["content"] == *text)
-}
-
-/// Whether the transcript at `path` says that the queued message `text` went into the turn that
-/// began with `prompt`. Its queue note is looked for from the prompt on, however long the turn
-/// ran: a turn of many tool calls can leave it megabytes before the transcript's end.
-fn joined_turn(path: &Path, prompt: &str, text: &str) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut in_turn = prompt.is_empty();
-    let mut started = in_turn;
-    let mut anywhere = false;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if line.contains("queue-operation") {
-            if joined(&line, text) {
-                if in_turn {
-                    return true;
-                }
-                anywhere = true;
+/// Where the transcript at `path` says that the queued message `text` is: the last it notes of it.
+/// All of it is read, since a turn of many tool calls can leave the note megabytes before the end.
+/// `None` when it cannot be read. The tag in `text` tells it from any other message.
+fn place_of(path: &Path, text: &str) -> Option<Place> {
+    let file = std::fs::File::open(path).ok()?;
+    // Few lines have the tag, and it reads the same in JSON: only those are parsed.
+    let tag = text.rfind('[').map_or(text, |at| &text[at..]);
+    let mut place = Place::Missing;
+    for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        if !line.contains(tag) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        // Messages taken back into the input line can go out again as one, and Claude puts a long
+        // one between tags of its own.
+        let has = |said: &Value| said.as_str().is_some_and(|said| said.contains(text));
+        if entry["type"] == "queue-operation" && has(&entry["content"]) {
+            place = match entry["operation"].as_str() {
+                Some("enqueue") => Place::Queued,
+                Some("remove") => Place::Joined,
+                Some("popAll") => Place::TakenBack,
+                _ => place,
+            };
+        } else if entry["type"] == "user" {
+            // One that waits for the next turn leaves as `dequeue`, without its text, and is then
+            // a message of its own.
+            let content = &entry["message"]["content"];
+            if has(content) || has(&content[0]["text"]) {
+                place = Place::Turn;
             }
-        } else if !in_turn
-            && !prompt.is_empty()
-            && line.contains(prompt)
-            && serde_json::from_str::<Value>(&line).is_ok_and(|entry| {
-                entry["type"] == "user" && entry["promptId"].as_str() == Some(prompt)
-            })
-        {
-            in_turn = true;
-            started = true;
         }
     }
-    // A transcript that never shows the prompt line still counts what it notes anywhere.
-    !started && anywhere
+    Some(place)
 }
 
-/// Claude's id for the turn that began with the message `text`, in the transcript at `path`.
+/// Claude's id for the turn that began with the queued message `text`, in the transcript at `path`.
 fn prompt_of(path: &Path, text: &str) -> Option<String> {
     tail(path).lines().rev().find_map(|line| {
         let entry = serde_json::from_str::<Value>(line).ok()?;
         let content = &entry["message"]["content"];
         let said = content.as_str().or_else(|| content[0]["text"].as_str())?;
-        (entry["type"] == "user" && said == text)
+        (entry["type"] == "user" && said.contains(text))
             .then(|| entry["promptId"].as_str().map(str::to_owned))?
     })
 }
@@ -1400,7 +1585,7 @@ pub fn type_into(tmux: &Path, pane: &str, text: &str) -> Result<(), String> {
     tell(&["paste-buffer", "-d", "-p", "-b", &buffer]).ok_or_else(gone)?;
     // Enter in the same breath would count as part of the paste.
     std::thread::sleep(Duration::from_millis(150));
-    press(tmux, pane, "Enter");
+    tell(&["send-keys", "Enter"]).ok_or_else(gone)?;
     Ok(())
 }
 
@@ -1647,7 +1832,7 @@ fn hook_settings(exe: &Path) -> Value {
 }
 
 /// Huss's own tools, which the director may call without asking.
-pub const TOOLS: [&str; 16] = [
+pub const TOOLS: [&str; 17] = [
     "ask_user",
     "report_status",
     "remember",
@@ -1660,6 +1845,7 @@ pub const TOOLS: [&str; 16] = [
     "run_raycast_script",
     "start_claude_session",
     "answer_command",
+    "find_context",
     "operate_mac",
     "list_sessions",
     "read_session",
@@ -2454,19 +2640,9 @@ mod tests {
                     line: "Queued: b".into()
                 },
                 Event::CommandDot {
-                    id: 2,
-                    state: DotState::Working,
-                    line: "Working on: b".into()
-                },
-                Event::CommandDot {
                     id: 3,
                     state: DotState::Waiting,
                     line: "Queued: c".into()
-                },
-                Event::CommandDot {
-                    id: 3,
-                    state: DotState::Working,
-                    line: "Working on: c".into()
                 },
             ]
         );
@@ -2478,6 +2654,16 @@ mod tests {
             incoming.try_iter().collect::<Vec<_>>(),
             [
                 done(1, Finished::Nothing("One.".into())),
+                Event::CommandDot {
+                    id: 2,
+                    state: DotState::Working,
+                    line: "Working on: b".into()
+                },
+                Event::CommandDot {
+                    id: 3,
+                    state: DotState::Working,
+                    line: "Working on: c".into()
+                },
                 Event::CommandDot {
                     id: 3,
                     state: DotState::Done,
@@ -2561,7 +2747,8 @@ mod tests {
         let prompt = json!({ "type": "user", "promptId": "p1", "message": { "content": "a" } });
         let user = json!({ "type": "user", "promptId": "p2", "message": { "content": c } });
         std::fs::write(&path, format!("{prompt}\n{log}{user}\n")).unwrap();
-        assert!(joined(&log, &b) && !joined(&log, &c));
+        assert_eq!(place_of(&path, &b), Some(Place::Joined));
+        assert_eq!(place_of(&path, &c), Some(Place::Turn));
         assert_eq!(prompt_of(&path, &c).as_deref(), Some("p2"));
         assert_eq!(prompt_of(&path, &b), None);
 
@@ -2585,19 +2772,9 @@ mod tests {
                     line: "Queued: b".into()
                 },
                 Event::CommandDot {
-                    id: 2,
-                    state: DotState::Working,
-                    line: "Working on: b".into()
-                },
-                Event::CommandDot {
                     id: 3,
                     state: DotState::Waiting,
                     line: "Queued: c".into()
-                },
-                Event::CommandDot {
-                    id: 3,
-                    state: DotState::Working,
-                    line: "Working on: c".into()
                 },
                 Event::CommandDot {
                     id: 2,
@@ -2605,7 +2782,12 @@ mod tests {
                     line: "Both.".into()
                 },
                 done(2, Finished::Acted),
-                done(1, Finished::Nothing("Both.".into()))
+                done(1, Finished::Nothing("Both.".into())),
+                Event::CommandDot {
+                    id: 3,
+                    state: DotState::Working,
+                    line: "Working on: c".into()
+                },
             ]
         );
         // The other one is under way now, under an id of its own.
@@ -2616,25 +2798,259 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// The transcript of a session at work on "a", which the test goes on writing as Claude does.
+    struct Log(PathBuf);
+
+    impl Log {
+        fn new(name: &str) -> Log {
+            let path = std::env::temp_dir().join(format!("huss-{name}-{}", std::process::id()));
+            std::fs::write(&path, "").unwrap();
+            let log = Log(path);
+            log.user("p1", "a");
+            log
+        }
+        fn add(&self, entry: Value) {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.0)
+                .unwrap();
+            writeln!(file, "{entry}").unwrap();
+        }
+        fn user(&self, prompt: &str, text: &str) {
+            self.add(json!({ "type": "user", "promptId": prompt, "message": { "content": text } }));
+        }
+        fn note(&self, operation: &str, text: &str) {
+            self.add(
+                json!({ "type": "queue-operation", "operation": operation, "content": text }),
+            );
+        }
+        /// A director whose command 1 is this transcript's turn, and that has queued "b" as 2.
+        fn queued(&self) -> (Director<Fake>, Receiver<Event>, Instant) {
+            let (mut d, incoming) = director();
+            let t = Instant::now();
+            say(&mut d, 1, "a", t);
+            ready(&mut d, t);
+            let mut accepted = submit();
+            accepted["transcript_path"] = json!(self.0);
+            accepted["prompt_id"] = json!("p1");
+            hook(&mut d, accepted, t);
+            say(&mut d, 2, "b", t);
+            assert_eq!(d.pane.did.last().unwrap(), "send b [command 2]");
+            assert_eq!(dots(&incoming), [(2, DotState::Waiting, "Queued: b".into())]);
+            (d, incoming, t)
+        }
+    }
+
+    impl Drop for Log {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// What the dots of queued commands were told since.
+    fn dots(incoming: &Receiver<Event>) -> Vec<(u64, DotState, String)> {
+        incoming
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::CommandDot { id, state, line } => Some((id, state, line)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const B: &str = "b [command 2]";
+
     #[test]
-    fn a_queue_note_from_an_earlier_turn_does_not_count_as_joined() {
-        let path = std::env::temp_dir().join(format!("huss-turns-{}", std::process::id()));
-        let line = |value: Value| value.to_string() + "\n";
-        let user = |prompt: &str, text: &str| {
-            line(json!({ "type": "user", "promptId": prompt, "message": { "content": text } }))
+    fn the_last_note_of_a_queued_message_says_where_it_is() {
+        let log = Log::new("place");
+        let place = || place_of(&log.0, B);
+        assert_eq!(place(), Some(Place::Missing));
+        log.note("enqueue", B);
+        assert_eq!(place(), Some(Place::Queued));
+        // Another one's note, and a tool that prints the text, say nothing of it.
+        log.note("remove", "b [command 3]");
+        log.add(json!({ "type": "user", "message": { "content":
+            [{ "type": "tool_result", "content": B }] } }));
+        assert_eq!(place(), Some(Place::Queued));
+        log.note("popAll", B);
+        assert_eq!(place(), Some(Place::TakenBack));
+        log.note("enqueue", &format!("{B}\nc [command 3]"));
+        assert_eq!(place(), Some(Place::Queued));
+        log.note("remove", B);
+        assert_eq!(place(), Some(Place::Joined));
+        log.user("p2", B);
+        assert_eq!(place(), Some(Place::Turn));
+        assert_eq!(place_of(Path::new("/nowhere"), B), None);
+        // As Claude writes a long one.
+        let long = format!("{}\"so\" [command 4]", "word ".repeat(300));
+        let pasted = format!("<pasted_content id=\"05c6\">\n{long}\n</pasted_content id=\"05c6\">");
+        log.note("enqueue", &pasted);
+        assert_eq!(place_of(&log.0, &long), Some(Place::Queued));
+        log.user("p3", &pasted);
+        assert_eq!(place_of(&log.0, &long), Some(Place::Turn));
+        assert_eq!(prompt_of(&log.0, &long).as_deref(), Some("p3"));
+    }
+
+    #[test]
+    fn a_queued_command_shows_as_queued_until_claude_takes_it_into_the_turn() {
+        let log = Log::new("joins");
+        let (mut d, incoming, t) = log.queued();
+        log.note("enqueue", B);
+        // Claude's hook for it comes as it is queued, not as it is taken.
+        hook(&mut d, submit(), t);
+        for n in 1..50 {
+            d.tick(t + n * LOOK);
+        }
+        assert_eq!(dots(&incoming), []);
+        log.note("remove", B);
+        d.tick(t + 50 * LOOK);
+        d.tick(t + 51 * LOOK);
+        assert_eq!(
+            dots(&incoming),
+            [(2, DotState::Working, "Working on: b".into())]
+        );
+        // There is nothing left for a click to send.
+        d.on(Message::SendNow, t);
+        assert_eq!(d.pane.did.last().unwrap(), "send b [command 2]");
+    }
+
+    #[test]
+    fn a_queued_command_shows_as_queued_until_its_own_turn_begins() {
+        let log = Log::new("turn");
+        let (mut d, incoming, t) = log.queued();
+        log.note("enqueue", B);
+        hook(&mut d, stop("One."), t);
+        d.tick(t + 20 * LOOK);
+        assert_eq!(dots(&incoming), []);
+        d.on(Message::SendNow, t);
+        assert_eq!(d.pane.did.last().unwrap(), "send now");
+        log.user("p2", B);
+        d.tick(t + 21 * LOOK);
+        assert_eq!(
+            dots(&incoming),
+            [(2, DotState::Working, "Working on: b".into())]
+        );
+        hook(&mut d, stop("Two."), t);
+        assert_eq!(dots(&incoming), [(2, DotState::Done, "Two.".into())]);
+        assert!(d.run.is_none());
+    }
+
+    #[test]
+    fn the_end_of_another_turn_does_not_end_a_command_still_queued() {
+        let log = Log::new("held");
+        let (mut d, incoming, t) = log.queued();
+        log.note("enqueue", B);
+        hook(&mut d, stop("One."), t);
+        let end = |prompt: &str, reply: &str| {
+            let mut event = stop(reply);
+            event["prompt_id"] = json!(prompt);
+            event
         };
-        let note = |operation: &str, text: &str| {
-            line(json!({ "type": "queue-operation", "operation": operation, "content": text }))
-        };
-        let log = user("p1", "a")
-            + &note("enqueue", "b")
-            + &note("remove", "b")
-            + &user("p2", "a")
-            + &note("enqueue", "b");
-        std::fs::write(&path, log).unwrap();
-        assert!(joined_turn(&path, "p1", "b"));
-        assert!(!joined_turn(&path, "p2", "b"));
-        let _ = std::fs::remove_file(&path);
+        hook(&mut d, end("other", "Not yours."), t);
+        assert_eq!(dots(&incoming), []);
+        // Its own end can come before the transcript tells of its beginning.
+        hook(&mut d, end("p2", "Two."), t);
+        assert_eq!(dots(&incoming), []);
+        log.user("p2", B);
+        d.tick(t + LOOK);
+        assert_eq!(
+            dots(&incoming),
+            [
+                (2, DotState::Working, "Working on: b".into()),
+                (2, DotState::Done, "Two.".into())
+            ]
+        );
+        assert!(d.run.is_none());
+    }
+
+    #[test]
+    fn a_queued_command_the_window_lost_is_sent_again() {
+        let log = Log::new("lost");
+        let (mut d, incoming, t) = log.queued();
+        hook(&mut d, stop("One."), t);
+        d.tick(t + LOOK);
+        assert_eq!(d.pane.did.len(), 3, "it may still be on its way");
+        // The Enter would pick an answer.
+        d.pane.screen = "❯ 1. Yes".into();
+        d.tick(t + ACCEPT);
+        assert_eq!(d.pane.did.len(), 3);
+        d.pane.screen = String::new();
+        d.tick(t + ACCEPT + LOOK);
+        assert_eq!(d.pane.did[3..], ["send b"]);
+        assert_eq!(dots(&incoming), []);
+        hook(&mut d, submit(), t + ACCEPT + LOOK);
+        assert_eq!(
+            dots(&incoming),
+            [(2, DotState::Working, "Working on: b".into())]
+        );
+    }
+
+    #[test]
+    fn a_queued_command_taken_back_in_the_window_is_not_sent() {
+        let log = Log::new("back");
+        let (mut d, incoming, t) = log.queued();
+        log.note("enqueue", B);
+        log.note("popAll", B);
+        hook(&mut d, stop("One."), t);
+        assert_eq!(
+            dots(&incoming),
+            [(2, DotState::Failed, unsent(TAKEN_BACK))]
+        );
+        assert!(d.run.is_none() && d.queue.is_empty());
+    }
+
+    #[test]
+    fn one_taken_back_after_the_turn_is_not_sent_either() {
+        let log = Log::new("back-late");
+        let (mut d, incoming, t) = log.queued();
+        log.note("enqueue", B);
+        hook(&mut d, stop("One."), t);
+        log.note("popAll", B);
+        d.tick(t + LOOK);
+        assert_eq!(
+            dots(&incoming),
+            [(2, DotState::Failed, unsent(TAKEN_BACK))]
+        );
+        assert!(d.run.is_none());
+    }
+
+    #[test]
+    fn a_window_that_closes_says_which_commands_were_not_sent() {
+        // While another command is under way, and when it is the queued one's turn.
+        for over in [false, true] {
+            let log = Log::new(&format!("closed-{over}"));
+            let (mut d, incoming, t) = log.queued();
+            log.note("enqueue", B);
+            if over {
+                hook(&mut d, stop("One."), t);
+            }
+            d.pane.dead = true;
+            d.tick(t + LOOK);
+            assert_eq!(
+                dots(&incoming),
+                [(
+                    2,
+                    DotState::Failed,
+                    "Not sent: the director's window was closed".into()
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn stop_drops_a_command_whose_turn_has_not_begun() {
+        let log = Log::new("stopped");
+        let (mut d, incoming, t) = log.queued();
+        log.note("enqueue", B);
+        hook(&mut d, stop("One."), t);
+        say(&mut d, 3, "stop", t);
+        // Out of Claude's queue too, or it would go out by itself.
+        assert_eq!(d.pane.did.last().unwrap(), "interrupt 1");
+        assert_eq!(
+            dots(&incoming),
+            [(2, DotState::Failed, "Stopped".into())]
+        );
     }
 
     #[test]
@@ -2674,11 +3090,6 @@ mod tests {
                     id: 2,
                     state: DotState::Waiting,
                     line: "Queued: b".into()
-                },
-                Event::CommandDot {
-                    id: 2,
-                    state: DotState::Working,
-                    line: "Working on: b".into()
                 },
                 Event::CommandDot {
                     id: 2,
@@ -2730,6 +3141,8 @@ mod tests {
         hook(&mut d, stop(""), t);
         assert_eq!(d.pane.did, ["start", "send a", "send b"]);
         assert!(!d.run.as_ref().unwrap().accepted);
+        assert_eq!(dots(&incoming), [], "Claude has not accepted it");
+        hook(&mut d, submit(), t);
         let events: Vec<_> = incoming.try_iter().collect();
         assert!(
             events.iter().any(|event| matches!(
@@ -2760,11 +3173,6 @@ mod tests {
                     id: 2,
                     state: DotState::Waiting,
                     line: "Queued: b".into()
-                },
-                Event::CommandDot {
-                    id: 2,
-                    state: DotState::Working,
-                    line: "Working on: b".into()
                 },
                 Event::CommandDot {
                     id: 2,

@@ -5,7 +5,7 @@
 //! when there is nothing left to move.
 //! Main thread only.
 
-use crate::content::{PADDING, TEXT_SIZE};
+use crate::content::{EDGE, PADDING, TEXT_SIZE};
 use crate::motion::{self, MORPH, reduce_motion};
 use crate::overlay::HEIGHT;
 use objc2::MainThreadMarker;
@@ -111,6 +111,8 @@ impl Glide {
 /// The content of a line of work under way.
 pub struct Progress {
     text: String,
+    /// The light sweeps through the text: the work goes on.
+    lit: bool,
     /// The slit the texts sweep through, and its soft edges.
     slit: Retained<CALayer>,
     mask: Retained<CAGradientLayer>,
@@ -139,6 +141,7 @@ impl Progress {
         }
         let mut progress = Progress {
             text: String::new(),
+            lit: true,
             slit,
             mask,
             texts: Vec::new(),
@@ -169,14 +172,24 @@ impl Progress {
 
     /// Sweeps `text` up into the place of the one on show. Does nothing when it is the same.
     pub fn say(&mut self, text: &str, animate: bool, mtm: MainThreadMarker) {
-        if self.text == text {
+        self.put(text, true, animate, mtm);
+    }
+
+    /// The same for a `text` that is no longer worked on: no light sweeps through it.
+    pub fn rest(&mut self, text: &str, animate: bool, mtm: MainThreadMarker) {
+        self.put(text, false, animate, mtm);
+    }
+
+    fn put(&mut self, text: &str, lit: bool, animate: bool, mtm: MainThreadMarker) {
+        if self.text == text && self.lit == lit {
             return;
         }
+        self.lit = lit;
         let animate = animate && !reduce_motion();
         let now = Instant::now();
         let font = NSFont::systemFontOfSize(TEXT_SIZE);
         let width = measure(text, &font).ceil();
-        let layer = shimmer(text, &font, width, mtm);
+        let layer = shimmer(text, &font, width, lit, mtm);
         without_animation(|| self.slit.addSublayer(&layer));
         self.texts.push(layer);
         let last = (self.texts.len() - 1) as f64;
@@ -250,7 +263,7 @@ impl Progress {
             let size = NSSize::new(text_width, SLIT);
             let bottom = SLIT_BOTTOM;
             self.slit
-                .setFrame(NSRect::new(NSPoint::new(PADDING, bottom), size));
+                .setFrame(NSRect::new(NSPoint::new(EDGE, bottom), size));
             self.mask.setFrame(NSRect::new(NSPoint::ZERO, size));
             for (index, layer) in self.texts.iter().enumerate() {
                 let y = text_bottom() + motion::rise(position, index, TEXT_PITCH);
@@ -496,8 +509,15 @@ pub(crate) fn soft_edges() -> Retained<CAGradientLayer> {
 }
 
 /// Grey text with a band of white sweeping through it from left to right, over and over. The
-/// window server runs the sweep, so it costs this process nothing while it plays.
-fn shimmer(text: &str, font: &NSFont, width: f64, mtm: MainThreadMarker) -> Retained<CALayer> {
+/// window server runs the sweep, so it costs this process nothing while it plays. Without `lit` it
+/// stays grey.
+fn shimmer(
+    text: &str,
+    font: &NSFont,
+    width: f64,
+    lit: bool,
+    mtm: MainThreadMarker,
+) -> Retained<CALayer> {
     let size = NSSize::new(width, text_height(font.ascender()));
     let frame = NSRect::new(NSPoint::ZERO, size);
     let mask = text_layer(text, font, scale(mtm));
@@ -511,7 +531,7 @@ fn shimmer(text: &str, font: &NSFont, width: f64, mtm: MainThreadMarker) -> Reta
     unsafe { gradient.setMask(Some(&mask)) };
     let (from, to) = sweep();
     gradient.setLocations(Some(&numbers(from)));
-    if !reduce_motion() {
+    if lit && !reduce_motion() {
         let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("locations")));
         // SAFETY: locations are arrays of numbers.
         unsafe {

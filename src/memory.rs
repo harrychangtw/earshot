@@ -3,6 +3,7 @@
 //! on this Mac, which only commands given through Huss write to.
 
 use crate::ask::clip;
+use crate::hlog;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -49,7 +50,7 @@ impl Memory {
     pub fn load(path: PathBuf) -> Memory {
         let contents = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                eprintln!("huss: memory not read, starting a new one: {e}");
+                hlog!("memory not read, starting a new one: {e}");
                 let _ = std::fs::rename(&path, path.with_extension("json.bad"));
                 Contents::default()
             }),
@@ -89,7 +90,7 @@ impl Memory {
     pub fn used(&mut self, name: &str) {
         self.used_at(name, seconds());
         if let Err(e) = self.save() {
-            eprintln!("huss: {e}");
+            hlog!("{e}");
         }
     }
 

@@ -1,6 +1,7 @@
 //! Microphone capture: 16 kHz mono in memory, open only between `start` and `finish`.
 
 use crate::ffi::*;
+use crate::hlog;
 use objc2_foundation::NSString;
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -558,8 +559,8 @@ unsafe fn open_queue(info: *mut c_void, uid: Option<&str>) -> Result<AudioQueueR
                     std::mem::size_of::<CFTypeRef>() as u32,
                 );
                 if status != 0 {
-                    eprintln!(
-                        "huss: could not select microphone {uid:?} ({status}); using the system default"
+                    hlog!(
+                        "could not select microphone {uid:?} ({status}); using the system default"
                     );
                 }
             }
@@ -613,7 +614,7 @@ impl Recording {
         if let Input::Named(name) = input
             && choose(input, &devices).is_none()
         {
-            eprintln!("huss: no microphone named {name:?}; using the system default");
+            hlog!("no microphone named {name:?}; using the system default");
         }
         let default_uid = default_input_uid();
         let choices = candidates(input, &devices, default_uid.as_deref());
@@ -648,8 +649,8 @@ impl Recording {
                 }
             }
             if index + 1 < choices.len() {
-                eprintln!(
-                    "huss: microphone {} failed ({last}); trying another",
+                hlog!(
+                    "microphone {} failed ({last}); trying another",
                     uid.as_deref().unwrap_or("(system default)")
                 );
             }

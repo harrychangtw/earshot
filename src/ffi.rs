@@ -26,6 +26,10 @@ pub const kCGEventSourceStatePrivate: i32 = -1;
 pub const kCGEventSourceStateCombinedSessionState: i32 = 0;
 pub const kCGEventSourceStateHIDSystemState: i32 = 1;
 
+pub const kCGWindowListOptionOnScreenOnly: u32 = 1;
+pub const kCGWindowListExcludeDesktopElements: u32 = 1 << 4;
+pub const kAXValueCGRectType: u32 = 3;
+
 pub const kCGEventFlagMaskControl: u64 = 0x0004_0000;
 
 pub const kCGEventFlagMaskCommand: u64 = 0x0010_0000;
@@ -44,6 +48,34 @@ unsafe extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
     pub fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
     pub static kAXTrustedCheckOptionPrompt: CFTypeRef;
+    pub fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    pub fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    pub fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
+    pub fn AXUIElementCopyAttributeValue(
+        element: CFTypeRef,
+        name: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> i32;
+    pub fn AXUIElementCopyMultipleAttributeValues(
+        element: CFTypeRef,
+        names: CFTypeRef,
+        options: u32,
+        values: *mut CFTypeRef,
+    ) -> i32;
+    pub fn AXUIElementCopyParameterizedAttributeValue(
+        element: CFTypeRef,
+        name: CFTypeRef,
+        parameter: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> i32;
+    pub fn AXUIElementSetAttributeValue(
+        element: CFTypeRef,
+        name: CFTypeRef,
+        value: CFTypeRef,
+    ) -> i32;
+    pub fn AXValueGetTypeID() -> usize;
+    pub fn AXValueGetValue(value: CFTypeRef, kind: u32, to: *mut c_void) -> bool;
+    pub fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> CFTypeRef;
     pub fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -91,6 +123,7 @@ unsafe extern "C" {
     pub fn CFRunLoopAddSource(rl: CFTypeRef, src: CFTypeRef, mode: CFTypeRef);
     pub fn CFRunLoopRun();
     pub fn CFRelease(cf: CFTypeRef);
+    pub fn CFGetTypeID(cf: CFTypeRef) -> usize;
     pub fn CFDataCreateMutable(alloc: CFTypeRef, capacity: isize) -> *mut c_void;
 }
 

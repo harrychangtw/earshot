@@ -4,6 +4,7 @@ mod app;
 mod ask;
 mod audio;
 mod bench;
+mod caption;
 mod command;
 mod compose;
 mod config;
@@ -18,6 +19,8 @@ mod hotkey;
 mod insert;
 mod ipc;
 mod legacy;
+mod locate;
+mod log;
 mod mcp;
 mod memory;
 mod menu;
@@ -44,7 +47,7 @@ mod waveform;
 mod writer;
 
 const USAGE: &str = "usage: huss [doctor | download | transcribe WAV... | bench WAV [RUNS] | \
-                     listen SECONDS | mcp | preview NAME]";
+                     listen SECONDS | where [SECONDS] | mcp | preview NAME]";
 
 fn main() {
     // Without this ggml wakes the GPU driver twice a second for minutes after each dictation.
@@ -76,6 +79,11 @@ fn main() {
             Ok(seconds) => monitor::listen(seconds),
             Err(_) => Err(USAGE.into()),
         },
+        ["where"] => locate::show(0),
+        ["where", seconds] => match seconds.parse() {
+            Ok(seconds) => locate::show(seconds),
+            Err(_) => Err(USAGE.into()),
+        },
         ["mcp"] => mcp::serve(),
         ["hook"] => {
             ipc::hook();
@@ -84,7 +92,7 @@ fn main() {
         _ => Err(USAGE.into()),
     };
     if let Err(e) = done {
-        eprintln!("huss: {e}");
+        hlog!("{e}");
         std::process::exit(1);
     }
 }

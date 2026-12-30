@@ -89,6 +89,12 @@ pub fn copy_only(text: &str, _: MainThreadMarker) -> Result<(), Problem> {
     copy_to(&NSPasteboard::generalPasteboard(), text)
 }
 
+/// Puts `text` on the clipboard as the user's own copy, such as text selected on a card. Nothing
+/// else changes: no restore, no transient mark, and "Copy last dictation" keeps its text.
+pub fn copy_plain(text: &str) {
+    write_text(&NSPasteboard::generalPasteboard(), text);
+}
+
 /// As `copy_only`, on a chosen board.
 fn copy_to(board: &NSPasteboard, text: &str) -> Result<(), Problem> {
     let written = write_text(board, text);
