@@ -388,8 +388,9 @@ fn ask_operator(value: &Value, active: &Active, events: &Sender<Event>) {
         options,
         allow_free_text: true,
         owner: None,
+        questions: Vec::new(),
     };
-    let Ok(ask) = ask::prepare(draft) else {
+    let Ok(ask::Prepared::One(ask)) = ask::prepare(draft) else {
         send_answer(active, question_id, &Answer::Cancelled);
         return;
     };
@@ -449,7 +450,7 @@ fn answer_json(question: u64, answer: &Answer) -> Value {
     let text = match answer {
         Answer::Choice { label, .. } => label.as_str(),
         Answer::Text { text } => text.as_str(),
-        Answer::Cancelled => "",
+        Answer::Cancelled | Answer::Submitted { .. } => "",
     };
     json!({ "answer": question, "text": text })
 }

@@ -1,7 +1,7 @@
 //! One dictation after another: what happens at each key command, at each minute of a long hold
 //! and when a transcript is done. The microphone, the model and the screen sit behind `Stage`.
 
-use crate::ask::{Answer, Ask};
+use crate::ask::{self, Answer, Answered, Ask, AskBatch};
 use crate::audio::{SAMPLE_RATE, has_speech};
 use crate::feed::Activity;
 use crate::hotkey::{AnswerKey, Command};
@@ -31,6 +31,19 @@ pub struct QuestionView {
     /// The option highlighted for Up/Down and Enter, counted from 0.
     pub selected: usize,
     pub phase: AskPhase,
+    /// Where this card stands in a batch of questions, or `None` when it was asked alone.
+    pub batch: Option<BatchView>,
+}
+
+/// Where a card stands in a batch of questions asked together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchView {
+    /// Which card, counted from 0; the final submit step is `count`.
+    pub index: usize,
+    /// How many questions the batch asks, not counting its submit step.
+    pub count: usize,
+    /// The answer already given to this question, restored when the user comes back to it.
+    pub answered: Option<Answer>,
 }
 
 /// A reply from the director on its card.
@@ -46,6 +59,8 @@ pub struct ReplyView {
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Key(Command, Instant),
+    /// The user asked for the box to type to the director, from the menu.
+    Message,
     /// Recording number `.0` has a minute of sound to transcribe; the hold goes on.
     Chunk(u64),
     /// A transcript was inserted, or not.
@@ -104,9 +119,11 @@ pub enum Event {
     },
     /// A Claude session asked the user a question.
     Ask(Ask),
+    /// A Claude session asked several questions together: one card at a time, then a submit step.
+    AskBatch(AskBatch),
     /// Whoever asked question `.0` is gone or no longer wants to know.
     AskGone(u64),
-    /// The user is, or is no longer, in the middle of a message to the director.
+    /// The user is, or is no longer, in the middle of typing something other than an answer.
     Drafting(bool),
     /// The director reported what it has just done, in one line.
     Report(String),
@@ -122,12 +139,22 @@ pub enum Event {
     Collapse,
     /// The user scrolled up on the capsule: open a folded reply card back to its full size.
     Expand,
-    /// The user sent `text` from the box: an answer to question `ask`, or a message to the
-    /// director.
+    /// The user sent `text` from the box that was open for `to`.
     Typed {
-        ask: Option<u64>,
+        to: For,
         text: String,
     },
+}
+
+/// What the box to type in is open for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum For {
+    /// A message to the director.
+    Director,
+    /// An answer to the question with this number.
+    Answer(u64),
+    /// What the live monitor should know. The box holds all of it, and an empty one takes it away.
+    Monitor,
 }
 
 /// How a command finished.
@@ -250,9 +277,15 @@ pub trait Stage {
     fn open_answer(&mut self, id: u64) -> Result<(), Problem> {
         self.open(id)
     }
-    /// Opens the box to type in: an answer to question `ask`, or a message to the director. If it
-    /// is open for that already, closes it. `draft` takes the place of what was typed before.
-    fn compose(&mut self, _ask: Option<u64>, _draft: Option<String>) {}
+    /// Opens the box to type in for `to`. If it is open for that already, closes it. `draft` takes
+    /// the place of what was typed before.
+    fn compose(&mut self, _to: For, _draft: Option<String>) {}
+    /// Whether the live monitor listens.
+    fn monitoring(&self) -> bool {
+        false
+    }
+    /// Gives the live monitor `text` as its context, in the place of what it had.
+    fn context(&mut self, _text: String) {}
     /// Starts the live monitor, or finishes the one that runs.
     fn monitor(&mut self) -> Result<(), Problem> {
         Ok(())
@@ -274,6 +307,45 @@ pub trait Stage {
     fn activity(&mut self, _activity: Activity) {}
     /// Another command is under way now: its count and its rows start from nothing.
     fn next_command(&mut self) {}
+}
+
+/// A question waiting for the capsule: one asked alone, or a batch of them.
+enum Waiting {
+    One(Ask),
+    Batch(AskBatch),
+}
+
+impl Waiting {
+    fn id(&self) -> u64 {
+        match self {
+            Waiting::One(ask) => ask.id,
+            Waiting::Batch(batch) => batch.id,
+        }
+    }
+
+    fn owner(&self) -> Option<u64> {
+        match self {
+            Waiting::One(ask) => ask.owner,
+            Waiting::Batch(batch) => batch.owner,
+        }
+    }
+}
+
+/// A batch whose cards are on the capsule. Its answers stay here, one per question, until the
+/// user submits them, so an earlier question can be gone back to and revised.
+struct OpenBatch {
+    /// The id the answers go back under.
+    id: u64,
+    source: String,
+    owner: Option<u64>,
+    /// The questions, in order; each card has an id of its own.
+    questions: Vec<Ask>,
+    /// What the user answered to each question so far.
+    answers: Vec<Option<Answer>>,
+    /// The card on show: 0 for the first question; `questions.len()` for the submit step.
+    at: usize,
+    /// The id of the final submit card.
+    submit_id: u64,
 }
 
 /// A command that is not finished.
@@ -323,9 +395,11 @@ pub struct Session<S> {
     /// An older plain transcript's failure or clipboard notice, held until the command lands.
     plain_notice: Option<PlainNotice>,
     /// Questions waiting to be shown, oldest first.
-    asks: VecDeque<Ask>,
+    asks: VecDeque<Waiting>,
     /// The question on the capsule, if one is showing.
     question: Option<QuestionView>,
+    /// The batch whose card is on the capsule, keeping its answers until the user submits.
+    batch: Option<OpenBatch>,
     /// The director's reply, until it is dismissed or answered, or its time is up. A question goes on top of it.
     reply: Option<ReplyView>,
     /// The recording is a spoken answer, not dictation or a command.
@@ -353,14 +427,32 @@ fn notice_text(notice: PlainNotice) -> (String, bool) {
     }
 }
 
-/// Says that `ask` waits until the user is done writing.
-fn waiting_line(ask: &Ask) -> String {
-    let who = if ask.source.is_empty() {
-        "Claude"
-    } else {
-        &ask.source
-    };
-    format!("{who} has a question, once you are done writing")
+/// Says that a question or batch of questions from `source` waits until the user is done writing.
+fn waiting_line(source: &str, several: bool) -> String {
+    let who = if source.is_empty() { "Claude" } else { source };
+    let what = if several { "questions" } else { "a question" };
+    format!("{who} has {what}, once you are done writing")
+}
+
+/// The card for the final submit step of `batch`: every question with the answer given, and
+/// rows to submit or go back.
+fn submit_card(batch: &OpenBatch) -> Ask {
+    let mut question = String::from("Submit these answers?");
+    for (index, (ask, answer)) in batch.questions.iter().zip(&batch.answers).enumerate() {
+        let said = match answer {
+            Some(answer) => answer.brief(),
+            None => "not answered".into(),
+        };
+        question.push_str(&format!("\n{}. {} — {said}", index + 1, ask.question));
+    }
+    Ask {
+        id: batch.submit_id,
+        source: batch.source.clone(),
+        question,
+        options: vec!["Submit".into(), "Back".into()],
+        allow_free_text: false,
+        owner: batch.owner,
+    }
 }
 
 fn problem_text(problem: &Problem) -> (String, bool) {
@@ -385,6 +477,7 @@ impl<S: Stage> Session<S> {
             plain_notice: None,
             asks: VecDeque::new(),
             question: None,
+            batch: None,
             reply: None,
             answering: false,
             answer: 0,
@@ -441,10 +534,20 @@ impl<S: Stage> Session<S> {
                 self.cancel_recording();
             }
             Event::Key(Command::Answer(key), _) => self.answer_key(key),
-            Event::Key(Command::Compose, _) => {
-                let ask = self.question.as_ref().map(|view| view.ask.id);
+            // A card on show is answered first, then comes the monitor while it runs: a held right
+            // Shift, or the menu, still reaches the director.
+            Event::Key(Command::Compose, _)
+                if self.question.is_none() && self.reply.is_none() && self.stage.monitoring() =>
+            {
+                self.stage.compose(For::Monitor, None);
+            }
+            Event::Key(Command::Compose, _) | Event::Message => {
+                let to = match &self.question {
+                    Some(view) => For::Answer(view.ask.id),
+                    None => For::Director,
+                };
                 self.stage.command_started();
-                self.stage.compose(ask, None);
+                self.stage.compose(to, None);
             }
             Event::Key(Command::Monitor, _) => {
                 if let Err(problem) = self.stage.monitor() {
@@ -505,9 +608,22 @@ impl<S: Stage> Session<S> {
                     self.stage.answer(ask.id, Answer::Cancelled);
                 } else {
                     if self.drafting && self.question.is_none() {
-                        self.stage.report(waiting_line(&ask));
+                        self.stage.report(waiting_line(&ask.source, false));
                     }
-                    self.asks.push_back(ask);
+                    self.asks.push_back(Waiting::One(ask));
+                    self.pump_ask();
+                }
+            }
+            Event::AskBatch(batch) => {
+                if let Some(owner) = batch.owner
+                    && !self.commands.iter().any(|work| work.id == owner)
+                {
+                    self.stage.answer(batch.id, Answer::Cancelled);
+                } else {
+                    if self.drafting && self.question.is_none() {
+                        self.stage.report(waiting_line(&batch.source, true));
+                    }
+                    self.asks.push_back(Waiting::Batch(batch));
                     self.pump_ask();
                 }
             }
@@ -520,7 +636,7 @@ impl<S: Stage> Session<S> {
             Event::ReplyExpired => self.close_reply(),
             Event::Collapse => self.collapse(),
             Event::Expand => self.expand(),
-            Event::Typed { ask, text } => self.typed(ask, text),
+            Event::Typed { to, text } => self.typed(to, text),
             Event::AnswerText { id, result } => {
                 // Not the latest recording: the user may dictate while an answer is written.
                 if id == self.answer
@@ -541,10 +657,14 @@ impl<S: Stage> Session<S> {
         }
     }
 
-    /// Text from the box: the answer to the question it was typed for, or the next message to the
-    /// director, which waits for the one under way as a spoken command does.
-    fn typed(&mut self, ask: Option<u64>, text: String) {
-        if let Some(ask) = ask {
+    /// Text from the box: the answer to the question it was typed for, the monitor's context, or
+    /// the next message to the director, which waits for the one under way as a spoken command does.
+    fn typed(&mut self, to: For, text: String) {
+        if to == For::Monitor {
+            self.stage.context(text);
+            return;
+        }
+        if let For::Answer(ask) = to {
             if self
                 .question
                 .as_ref()
@@ -558,7 +678,7 @@ impl<S: Stage> Session<S> {
                 // Nobody waits for it any more. The text is the user's to send elsewhere.
                 self.stage
                     .report("That question is over, so nothing was sent".into());
-                self.stage.compose(None, Some(text));
+                self.stage.compose(For::Director, Some(text));
             }
             return;
         }
@@ -791,12 +911,27 @@ impl<S: Stage> Session<S> {
         };
         let options = view.ask.options.clone();
         let selected = view.selected.min(options.len().saturating_sub(1));
+        let idle = view.phase == AskPhase::Idle;
+        // In a batch, Left and Right go to the previous and next question, or the submit step.
+        if self.batch.is_some() && idle {
+            match key {
+                AnswerKey::Left => {
+                    self.step(false);
+                    return;
+                }
+                AnswerKey::Right => {
+                    self.step(true);
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key {
             AnswerKey::Digit(n) => {
                 let n = n as usize;
                 if (1..=options.len()).contains(&n) {
                     let label = options[n - 1].clone();
-                    self.resolve_ask(Answer::Choice { index: n, label });
+                    self.answer_current(Answer::Choice { index: n, label });
                 }
             }
             AnswerKey::Up if !options.is_empty() => {
@@ -813,12 +948,12 @@ impl<S: Stage> Session<S> {
             }
             AnswerKey::Enter if !options.is_empty() => {
                 let label = options[selected].clone();
-                self.resolve_ask(Answer::Choice {
+                self.answer_current(Answer::Choice {
                     index: selected + 1,
                     label,
                 });
             }
-            AnswerKey::Escape => self.resolve_ask(Answer::Cancelled),
+            AnswerKey::Escape => self.dismiss_question(),
             _ => {}
         }
     }
@@ -826,11 +961,15 @@ impl<S: Stage> Session<S> {
     /// Answers the question on screen with what the user said or typed. When that is none of the
     /// options and it has to be one, the question stays.
     fn answer_in_words(&mut self, text: String) {
-        let Some(view) = self.question.as_ref() else {
+        let Some(answer) = self
+            .question
+            .as_ref()
+            .map(|view| view.ask.answer_in_words(text))
+        else {
             return;
         };
-        match view.ask.answer_in_words(text) {
-            Some(answer) => self.resolve_ask(answer),
+        match answer {
+            Some(answer) => self.answer_current(answer),
             None => {
                 self.stage.report("Pick one of the options".into());
                 self.set_phase(AskPhase::Idle);
@@ -838,11 +977,56 @@ impl<S: Stage> Session<S> {
         }
     }
 
+    /// Takes `answer` for the card on show: sent back at once for a question asked alone; kept
+    /// and moved past for a question in a batch; a batch's submit card submits or goes back.
+    fn answer_current(&mut self, answer: Answer) {
+        let Some(batch) = self.batch.as_ref() else {
+            self.resolve_ask(answer);
+            return;
+        };
+        let at = batch.at;
+        let count = batch.questions.len();
+        if at < count {
+            if let Some(batch) = self.batch.as_mut() {
+                batch.answers[at] = Some(answer);
+            }
+            self.show_batch_step(at + 1);
+            return;
+        }
+        // The submit card: row 1 submits, row 2 goes back to the last question.
+        match answer {
+            Answer::Choice { index: 1, .. } => self.submit_batch(),
+            Answer::Choice { index: 2, .. } => self.step(false),
+            _ => {}
+        }
+    }
+
+    /// Esc on a question: a batch is dismissed whole; a single question is answered cancelled.
+    fn dismiss_question(&mut self) {
+        if let Some(batch) = self.batch.take() {
+            self.question = None;
+            self.answering = false;
+            self.stage.answer(batch.id, Answer::Cancelled);
+            self.after_question();
+            return;
+        }
+        self.resolve_ask(Answer::Cancelled);
+    }
+
     /// Takes question `id` away: nobody waits for its answer any more.
     fn ask_gone(&mut self, id: u64) {
-        self.asks.retain(|ask| ask.id != id);
-        if self.question.take_if(|view| view.ask.id == id).is_none() {
+        self.asks.retain(|waiting| waiting.id() != id);
+        let single = self.question.as_ref().is_some_and(|view| view.ask.id == id);
+        let batched = self
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.id == id);
+        if !single && !batched {
             return;
+        }
+        self.question = None;
+        if batched {
+            self.batch = None;
         }
         if self.answering {
             self.answering = false;
@@ -862,6 +1046,98 @@ impl<S: Stage> Session<S> {
         self.after_question();
     }
 
+    /// Moves one card back or forward in the batch on show, restoring the answer already given.
+    /// Does nothing at either end, or while the card is not waiting for an answer.
+    fn step(&mut self, forward: bool) {
+        let Some(batch) = self.batch.as_ref() else {
+            return;
+        };
+        if self
+            .question
+            .as_ref()
+            .is_none_or(|view| view.phase != AskPhase::Idle)
+        {
+            return;
+        }
+        let count = batch.questions.len();
+        let at = batch.at;
+        let next = if forward {
+            (at + 1).min(count)
+        } else {
+            at.saturating_sub(1)
+        };
+        if next != at {
+            self.show_batch_step(next);
+        }
+    }
+
+    /// Shows card `at` of the batch on show: question `at`, or the final submit step at `count`.
+    fn show_batch_step(&mut self, at: usize) {
+        let Some(batch) = self.batch.as_mut() else {
+            return;
+        };
+        batch.at = at;
+        let count = batch.questions.len();
+        let (ask, selected, answered) = if at < count {
+            let ask = batch.questions[at].clone();
+            let answered = batch.answers[at].clone();
+            let selected = match &answered {
+                Some(Answer::Choice { index, .. })
+                    if *index >= 1 && *index <= ask.options.len() =>
+                {
+                    index - 1
+                }
+                _ => 0,
+            };
+            (ask, selected, answered)
+        } else {
+            (submit_card(batch), 0, None)
+        };
+        let view = QuestionView {
+            ask,
+            selected,
+            phase: AskPhase::Idle,
+            batch: Some(BatchView {
+                index: at,
+                count,
+                answered,
+            }),
+        };
+        self.question = Some(view.clone());
+        self.deferred = None;
+        self.stage.show(Status::Question(view));
+    }
+
+    /// Sends every answer of the batch back to whoever asked it, once all are answered.
+    fn submit_batch(&mut self) {
+        let Some(batch) = self.batch.as_ref() else {
+            return;
+        };
+        if let Some(missing) = batch.answers.iter().position(Option::is_none) {
+            self.stage
+                .report("Answer every question before submitting".into());
+            self.show_batch_step(missing);
+            return;
+        }
+        let Some(batch) = self.batch.take() else {
+            return;
+        };
+        let answers: Vec<Answered> = batch
+            .questions
+            .iter()
+            .zip(batch.answers)
+            .map(|(ask, answer)| Answered {
+                question: ask.question.clone(),
+                answer: answer.unwrap_or(Answer::Cancelled),
+            })
+            .collect();
+        self.question = None;
+        self.answering = false;
+        self.stage
+            .answer(batch.id, Answer::Submitted { answers });
+        self.after_question();
+    }
+
     /// Updates the question on screen and shows its new phase.
     fn set_phase(&mut self, phase: AskPhase) {
         let Some(view) = self.question.as_mut() else {
@@ -877,16 +1153,35 @@ impl<S: Stage> Session<S> {
         if self.question.is_some() || self.recording || self.drafting || !self.pending.is_empty() {
             return;
         }
-        let Some(ask) = self.asks.pop_front() else {
+        let Some(next) = self.asks.pop_front() else {
             return;
         };
-        self.question = Some(QuestionView {
-            ask,
-            selected: 0,
-            phase: AskPhase::Idle,
-        });
         self.deferred = None;
-        self.set_phase(AskPhase::Idle);
+        match next {
+            Waiting::One(ask) => {
+                self.batch = None;
+                self.question = Some(QuestionView {
+                    ask,
+                    selected: 0,
+                    phase: AskPhase::Idle,
+                    batch: None,
+                });
+                self.set_phase(AskPhase::Idle);
+            }
+            Waiting::Batch(batch) => {
+                let count = batch.questions.len();
+                self.batch = Some(OpenBatch {
+                    id: batch.id,
+                    source: batch.source,
+                    owner: batch.owner,
+                    questions: batch.questions,
+                    answers: vec![None; count],
+                    at: 0,
+                    submit_id: ask::fresh_id(),
+                });
+                self.show_batch_step(0);
+            }
+        }
     }
 
     /// Puts the capsule back on what it showed before a question came up.
@@ -907,13 +1202,27 @@ impl<S: Stage> Session<S> {
 
     /// Dismisses the questions of command `id`, which is over, without touching any others.
     fn cancel_owned(&mut self, id: u64) {
-        self.asks.retain(|ask| ask.owner != Some(id));
-        if let Some(view) = self.question.take_if(|view| view.ask.owner == Some(id)) {
-            if self.answering {
-                self.answering = false;
-                self.recording = false;
-                self.stage.close();
+        self.asks.retain(|waiting| waiting.owner() != Some(id));
+        let batched = self.batch.as_ref().is_some_and(|batch| batch.owner == Some(id));
+        let single = self.batch.is_none()
+            && self
+                .question
+                .as_ref()
+                .is_some_and(|view| view.ask.owner == Some(id));
+        if !single && !batched {
+            return;
+        }
+        if self.answering {
+            self.answering = false;
+            self.recording = false;
+            self.stage.close();
+        }
+        if batched {
+            if let Some(batch) = self.batch.take() {
+                self.question = None;
+                self.stage.answer(batch.id, Answer::Cancelled);
             }
+        } else if let Some(view) = self.question.take() {
             self.stage.answer(view.ask.id, Answer::Cancelled);
         }
     }
@@ -1280,8 +1589,11 @@ mod tests {
         warmed: usize,
         /// Answers handed back, as (question id, answer).
         answers: Vec<(u64, Answer)>,
-        /// Boxes opened, as (question, draft).
-        composed: Vec<(Option<u64>, Option<String>)>,
+        /// Boxes opened, as (what for, draft).
+        composed: Vec<(For, Option<String>)>,
+        /// The live monitor listens, and what it was given.
+        monitoring: bool,
+        contexts: Vec<String>,
         reports: Vec<String>,
         /// Lasting dots set, as (key, state, line).
         dots: Vec<(String, DotState, String)>,
@@ -1332,8 +1644,14 @@ mod tests {
                 }
             }
         }
-        fn compose(&mut self, ask: Option<u64>, draft: Option<String>) {
-            self.composed.push((ask, draft));
+        fn compose(&mut self, to: For, draft: Option<String>) {
+            self.composed.push((to, draft));
+        }
+        fn monitoring(&self) -> bool {
+            self.monitoring
+        }
+        fn context(&mut self, text: String) {
+            self.contexts.push(text);
         }
         fn answer(&mut self, ask_id: u64, answer: Answer) {
             self.answers.push((ask_id, answer));
@@ -1941,16 +2259,52 @@ mod tests {
 
     fn typed(ask: Option<u64>, text: &str) -> Event {
         Event::Typed {
-            ask,
+            to: ask.map_or(For::Director, For::Answer),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn while_the_monitor_runs_the_box_is_for_its_context() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.stage.monitoring = true;
+        s.on(key(Command::Compose));
+        assert_eq!(s.stage.composed, [(For::Monitor, None)]);
+        s.on(Event::Typed {
+            to: For::Monitor,
+            text: "earshot".into(),
+        });
+        assert_eq!(s.stage.contexts, ["earshot"]);
+        // It is no message to the director, and leaves the capsule alone.
+        assert!(s.stage.classified.is_empty());
+        assert!(s.stage.shown.is_empty());
+        // The menu says that it is for the director, and a voice command goes there as well.
+        s.on(Event::Message);
+        assert_eq!(s.stage.composed.last(), Some(&(For::Director, None)));
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        assert_eq!(s.stage.tasks, [Task::Command]);
+        // A question is answered first.
+        s.on(Event::Ask(ask(7, "Which?", &["a", "b"], None)));
+        s.on(key(Command::Compose));
+        assert_eq!(s.stage.composed.last(), Some(&(For::Answer(7), None)));
+        // So is a reply on its card, which says that two taps do that.
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.stage.monitoring = true;
+        s.on(Event::Wake(Ok(Finished::Reply("Which one?".into()))));
+        s.on(key(Command::Compose));
+        assert_eq!(s.stage.composed, [(For::Director, None)]);
+        // Once the monitor is over, the box is the director's again.
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(key(Command::Compose));
+        assert_eq!(s.stage.composed, [(For::Director, None)]);
     }
 
     #[test]
     fn a_typed_message_goes_straight_to_the_director() {
         let mut s = session(0.1, SAMPLE_RATE);
         s.on(key(Command::Compose));
-        assert_eq!(s.stage.composed, [(None, None)]);
+        assert_eq!(s.stage.composed, [(For::Director, None)]);
         s.on(typed(None, "open Safari"));
         assert_eq!(s.stage.classified, ["open Safari"]);
         assert_eq!(s.stage.shown, [Status::Progress("Thinking…".into())]);
@@ -2018,7 +2372,7 @@ mod tests {
         let mut s = session(0.1, SAMPLE_RATE);
         s.on(Event::Ask(ask(7, "Which?", &["a", "b"], None)));
         s.on(key(Command::Compose));
-        assert_eq!(s.stage.composed, [(Some(7), None)]);
+        assert_eq!(s.stage.composed, [(For::Answer(7), None)]);
         s.on(typed(Some(7), "neither"));
         assert_eq!(
             s.stage.answers,
@@ -2034,7 +2388,7 @@ mod tests {
         s.on(typed(Some(7), "wait"));
         assert_eq!(s.stage.answers.len(), 1);
         assert!(s.stage.classified.is_empty());
-        assert_eq!(s.stage.composed.last(), Some(&(None, Some("wait".into()))));
+        assert_eq!(s.stage.composed.last(), Some(&(For::Director, Some("wait".into()))));
         // A message meant for the director does not answer a question that came up meanwhile.
         s.on(Event::Ask(ask(8, "Sure?", &[], None)));
         s.on(typed(None, "open Safari"));
@@ -2047,6 +2401,7 @@ mod tests {
             ask,
             selected: 0,
             phase: AskPhase::Idle,
+            batch: None,
         })
     }
 
@@ -2082,6 +2437,7 @@ mod tests {
             ask: q,
             selected: 1,
             phase: AskPhase::Idle,
+            batch: None,
         });
         assert_eq!(s.stage.shown.last(), Some(&expected));
         s.on(key(Command::Answer(AnswerKey::Enter)));
@@ -2121,6 +2477,7 @@ mod tests {
                 ask: q.clone(),
                 selected: 0,
                 phase: AskPhase::Listening,
+                batch: None,
             }))
         );
         s.on(key(Command::Finish));
@@ -2131,6 +2488,7 @@ mod tests {
                 ask: q,
                 selected: 0,
                 phase: AskPhase::Writing,
+                batch: None,
             }))
         );
         s.on(Event::AnswerText {
@@ -2334,6 +2692,7 @@ mod tests {
                 ask: own,
                 selected: 0,
                 phase: AskPhase::Listening,
+                batch: None,
             }))
         );
         s.on(key(Command::Finish));
@@ -2798,6 +3157,7 @@ mod tests {
                     ask: q,
                     selected: 0,
                     phase: AskPhase::Listening,
+                    batch: None,
                 }))
             );
             s.on(key(Command::Finish));
@@ -2960,5 +3320,363 @@ mod tests {
         s.on(Event::Expand);
         assert!(s.stage.answers.is_empty());
         assert!(matches!(s.stage.shown.last(), Some(Status::Question(_))));
+    }
+
+    fn batch(id: u64, questions: &[(u64, &str, &[&str])], owner: Option<u64>) -> AskBatch {
+        AskBatch {
+            id,
+            source: "Claude".into(),
+            owner,
+            questions: questions
+                .iter()
+                .map(|(id, text, options)| Ask {
+                    id: *id,
+                    source: "Claude".into(),
+                    question: (*text).into(),
+                    options: options.iter().map(|o| (*o).into()).collect(),
+                    allow_free_text: true,
+                    owner,
+                })
+                .collect(),
+        }
+    }
+
+    fn shown_view(status: &Status) -> &QuestionView {
+        match status {
+            Status::Question(view) => view,
+            other => panic!("not a question: {other:?}"),
+        }
+    }
+
+    fn choice(index: usize, label: &str) -> Answer {
+        Answer::Choice {
+            index,
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn a_batch_asks_one_question_at_a_time_and_submits_them_together() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let b = batch(
+            20,
+            &[
+                (21, "Browser?", &["Safari", "Zen"]),
+                (22, "Profile?", &["Work", "Home"]),
+            ],
+            None,
+        );
+        s.on(Event::AskBatch(b));
+        let first = shown_view(s.stage.shown.last().unwrap()).clone();
+        assert_eq!(first.ask.question, "Browser?");
+        assert_eq!(
+            first.batch,
+            Some(BatchView {
+                index: 0,
+                count: 2,
+                answered: None
+            })
+        );
+        assert!(s.stage.answers.is_empty());
+
+        s.on(key(Command::Answer(AnswerKey::Digit(1))));
+        let second = shown_view(s.stage.shown.last().unwrap()).clone();
+        assert_eq!(second.ask.question, "Profile?");
+        assert_eq!(second.batch.as_ref().unwrap().index, 1);
+        assert!(
+            s.stage.answers.is_empty(),
+            "answers wait for the submit step"
+        );
+
+        s.on(key(Command::Answer(AnswerKey::Digit(2))));
+        let submit = shown_view(s.stage.shown.last().unwrap()).clone();
+        assert_eq!(
+            submit.batch,
+            Some(BatchView {
+                index: 2,
+                count: 2,
+                answered: None
+            })
+        );
+        assert_eq!(submit.ask.options, ["Submit", "Back"]);
+        assert!(submit.ask.question.starts_with("Submit these answers?"));
+        assert!(submit.ask.question.contains("1. Browser? — Safari"));
+        assert!(submit.ask.question.contains("2. Profile? — Home"));
+        assert!(s.stage.answers.is_empty());
+
+        // The second row goes back to the last question; moving on reaches submit again.
+        s.on(key(Command::Answer(AnswerKey::Digit(2))));
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap()).ask.question,
+            "Profile?"
+        );
+        s.on(key(Command::Answer(AnswerKey::Right)));
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap())
+                .batch
+                .as_ref()
+                .unwrap()
+                .index,
+            2
+        );
+        // Enter on the submit step sends every answer together, under the batch's id.
+        s.on(key(Command::Answer(AnswerKey::Enter)));
+        assert_eq!(
+            s.stage.answers,
+            [(
+                20,
+                Answer::Submitted {
+                    answers: vec![
+                        Answered {
+                            question: "Browser?".into(),
+                            answer: choice(1, "Safari"),
+                        },
+                        Answered {
+                            question: "Profile?".into(),
+                            answer: choice(2, "Home"),
+                        },
+                    ]
+                }
+            )]
+        );
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+    }
+
+    #[test]
+    fn left_and_right_move_through_a_batch_and_restore_answers_to_revise() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        let b = batch(
+            30,
+            &[
+                (31, "Browser?", &["Safari", "Zen"]),
+                (32, "Profile?", &["Work", "Home"]),
+                (33, "Theme?", &["Light", "Dark"]),
+            ],
+            None,
+        );
+        s.on(Event::AskBatch(b));
+        // Left at the first question does nothing.
+        s.on(key(Command::Answer(AnswerKey::Left)));
+        assert_eq!(shown_view(s.stage.shown.last().unwrap()).ask.id, 31);
+        // Answer each question; choosing moves on, and the submit step comes after the last.
+        s.on(key(Command::Answer(AnswerKey::Digit(2)))); // Zen
+        s.on(key(Command::Answer(AnswerKey::Digit(1)))); // Work
+        s.on(key(Command::Answer(AnswerKey::Digit(2)))); // Dark
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap())
+                .batch
+                .as_ref()
+                .unwrap()
+                .index,
+            3
+        );
+        // Right at the submit step does nothing.
+        s.on(key(Command::Answer(AnswerKey::Right)));
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap())
+                .batch
+                .as_ref()
+                .unwrap()
+                .index,
+            3
+        );
+        // Back from submit to the last question, which shows its answer again.
+        s.on(key(Command::Answer(AnswerKey::Left)));
+        let third = shown_view(s.stage.shown.last().unwrap());
+        assert_eq!(third.ask.question, "Theme?");
+        assert_eq!(third.selected, 1);
+        assert_eq!(third.batch.as_ref().unwrap().answered, Some(choice(2, "Dark")));
+        // Back to the second, then the first, each restoring its answer.
+        s.on(key(Command::Answer(AnswerKey::Left)));
+        let second = shown_view(s.stage.shown.last().unwrap());
+        assert_eq!(second.ask.question, "Profile?");
+        assert_eq!(second.selected, 0);
+        s.on(key(Command::Answer(AnswerKey::Left)));
+        let first = shown_view(s.stage.shown.last().unwrap());
+        assert_eq!(first.ask.question, "Browser?");
+        assert_eq!(first.selected, 1);
+        assert_eq!(
+            first.batch.as_ref().unwrap().answered.as_ref().map(Answer::brief),
+            Some("Zen".into())
+        );
+        // Revise the first answer: choosing moves on to the second, still restored.
+        s.on(key(Command::Answer(AnswerKey::Digit(1)))); // Safari
+        let second = shown_view(s.stage.shown.last().unwrap());
+        assert_eq!(second.ask.question, "Profile?");
+        assert_eq!(second.selected, 0);
+        // Forward through the last question to the submit step again.
+        s.on(key(Command::Answer(AnswerKey::Right)));
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap()).ask.question,
+            "Theme?"
+        );
+        s.on(key(Command::Answer(AnswerKey::Right)));
+        let submit = shown_view(s.stage.shown.last().unwrap());
+        assert_eq!(submit.batch.as_ref().unwrap().index, 3);
+        assert!(submit.ask.question.contains("1. Browser? — Safari"));
+        s.on(key(Command::Answer(AnswerKey::Digit(1))));
+        match &s.stage.answers[..] {
+            [(30, Answer::Submitted { answers })] => {
+                assert_eq!(answers[0].answer, choice(1, "Safari"));
+                assert_eq!(answers[1].answer, choice(1, "Work"));
+                assert_eq!(answers[2].answer, choice(2, "Dark"));
+            }
+            other => panic!("unexpected answers: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_typed_or_spoken_answer_in_a_batch_is_kept_and_moves_on() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(Event::AskBatch(batch(
+            70,
+            &[(71, "Which?", &["A", "B"]), (72, "Why?", &[])],
+            None,
+        )));
+        s.on(typed(Some(71), "the second one"));
+        let second = shown_view(s.stage.shown.last().unwrap());
+        assert_eq!(second.ask.question, "Why?");
+        assert!(s.stage.answers.is_empty());
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(Event::AnswerText {
+            id: s.id,
+            result: Ok("because".into()),
+        });
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap())
+                .batch
+                .as_ref()
+                .unwrap()
+                .index,
+            2
+        );
+        // Back to the first: its answer is restored; forward to the second: its words too.
+        s.on(key(Command::Answer(AnswerKey::Left)));
+        s.on(key(Command::Answer(AnswerKey::Left)));
+        let first = shown_view(s.stage.shown.last().unwrap());
+        assert_eq!(first.batch.as_ref().unwrap().answered, Some(choice(2, "B")));
+        s.on(key(Command::Answer(AnswerKey::Right)));
+        let second = shown_view(s.stage.shown.last().unwrap());
+        assert_eq!(
+            second.batch.as_ref().unwrap().answered,
+            Some(Answer::Text {
+                text: "because".into()
+            })
+        );
+    }
+
+    #[test]
+    fn submitting_with_an_unanswered_question_goes_back_to_it() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(Event::AskBatch(batch(
+            40,
+            &[(41, "One?", &["A"]), (42, "Two?", &["B"])],
+            None,
+        )));
+        // Skip ahead to the submit step without answering either question.
+        s.on(key(Command::Answer(AnswerKey::Right)));
+        s.on(key(Command::Answer(AnswerKey::Right)));
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap())
+                .batch
+                .as_ref()
+                .unwrap()
+                .index,
+            2
+        );
+        s.on(key(Command::Answer(AnswerKey::Enter)));
+        let back = shown_view(s.stage.shown.last().unwrap());
+        assert_eq!(back.ask.question, "One?");
+        assert_eq!(back.batch.as_ref().unwrap().index, 0);
+        assert!(s.stage.answers.is_empty());
+        assert!(
+            s.stage
+                .reports
+                .last()
+                .unwrap()
+                .contains("Answer every question")
+        );
+    }
+
+    #[test]
+    fn a_batch_can_be_dismissed_whole_and_does_not_move_while_answering_aloud() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(Event::AskBatch(batch(
+            50,
+            &[(51, "One?", &["A", "B"]), (52, "Two?", &["C"])],
+            None,
+        )));
+        s.on(key(Command::Answer(AnswerKey::Digit(1))));
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap()).ask.question,
+            "Two?"
+        );
+        // While an answer is being spoken, Left/Right leave the microphone alone and Esc cancels
+        // just the voice, keeping the question.
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Answer(AnswerKey::Left)));
+        s.on(key(Command::Answer(AnswerKey::Right)));
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap()).ask.question,
+            "Two?"
+        );
+        s.on(key(Command::Answer(AnswerKey::Escape)));
+        assert!(!s.stage.open);
+        assert!(s.stage.answers.is_empty());
+        // Answer aloud, go back from submit, then Esc dismisses the whole batch.
+        s.on(key(Command::StartVoice));
+        s.on(key(Command::Finish));
+        s.on(Event::AnswerText {
+            id: s.id,
+            result: Ok("C".into()),
+        });
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap())
+                .batch
+                .as_ref()
+                .unwrap()
+                .index,
+            2
+        );
+        s.on(key(Command::Answer(AnswerKey::Left)));
+        assert_eq!(
+            shown_view(s.stage.shown.last().unwrap()).ask.question,
+            "Two?"
+        );
+        s.on(key(Command::Answer(AnswerKey::Escape)));
+        assert_eq!(s.stage.answers, [(50, Answer::Cancelled)]);
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+    }
+
+    #[test]
+    fn a_batch_leaves_with_whoever_asked_it() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        s.on(Event::AskBatch(batch(
+            60,
+            &[(61, "One?", &["A"]), (62, "Two?", &["B"])],
+            None,
+        )));
+        assert!(matches!(s.stage.shown.last(), Some(Status::Question(_))));
+        s.on(Event::AskGone(60));
+        assert_eq!(s.stage.shown.last(), Some(&Status::Idle));
+        assert!(s.stage.answers.is_empty());
+    }
+
+    #[test]
+    fn a_batch_from_a_finished_command_is_cancelled() {
+        let mut s = session(0.1, SAMPLE_RATE);
+        running(&mut s);
+        s.on(Event::AskBatch(batch(
+            80,
+            &[(81, "One?", &["A"]), (82, "Two?", &["B"])],
+            Some(1),
+        )));
+        s.on(Event::CommandDone {
+            id: 1,
+            outcome: Ok(Finished::Acted),
+        });
+        assert_eq!(s.stage.answers, [(80, Answer::Cancelled)]);
+        assert_eq!(s.stage.shown.last(), Some(&Status::Done));
     }
 }

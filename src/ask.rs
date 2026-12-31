@@ -14,6 +14,8 @@ pub const MAX_QUESTION: usize = 300;
 pub const MAX_OPTION: usize = 80;
 /// The most options a question may carry.
 pub const MAX_OPTIONS: usize = 4;
+/// The most questions one batch may ask.
+pub const MAX_BATCH: usize = 8;
 /// The longest source name shown above the question.
 pub const MAX_SOURCE: usize = 40;
 
@@ -40,6 +42,29 @@ fn yes() -> bool {
     true
 }
 
+/// A batch of questions asked together: shown one at a time on the capsule, then a final
+/// submit step, and answered together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskBatch {
+    /// The batch's id, which its answer goes back under.
+    pub id: u64,
+    /// Who asked, shown above each question; empty when unknown.
+    #[serde(default)]
+    pub source: String,
+    /// The voice command that owns this batch, when the director asked it.
+    #[serde(default)]
+    pub owner: Option<u64>,
+    /// The questions, in order. Each has an id of its own for its card.
+    pub questions: Vec<Ask>,
+}
+
+/// One question of a batch and the answer given to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answered {
+    pub question: String,
+    pub answer: Answer,
+}
+
 /// How a question was answered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -50,6 +75,8 @@ pub enum Answer {
     Text { text: String },
     /// The user dismissed the question without answering.
     Cancelled,
+    /// The user submitted a batch of questions: one answer for each, in the order asked.
+    Submitted { answers: Vec<Answered> },
 }
 
 impl Answer {
@@ -59,6 +86,34 @@ impl Answer {
             Answer::Choice { index, label } => format!("The user chose option {index}: {label}"),
             Answer::Text { text } => format!("The user answered: {text}"),
             Answer::Cancelled => "The user dismissed the question without answering.".into(),
+            Answer::Submitted { answers } => {
+                let mut text = String::from("The user answered the questions:");
+                for (index, item) in answers.iter().enumerate() {
+                    let said = match &item.answer {
+                        Answer::Choice { index, label } => {
+                            format!("chose option {index}: {label}")
+                        }
+                        Answer::Text { text } => format!("answered: {text}"),
+                        Answer::Cancelled => "dismissed the question".into(),
+                        Answer::Submitted { .. } => item.answer.brief(),
+                    };
+                    text.push_str(&format!("\n{}. {} — {said}", index + 1, item.question));
+                }
+                text
+            }
+        }
+    }
+
+    /// The answer in a few words, for a card that shows it again to be revised.
+    pub fn brief(&self) -> String {
+        match self {
+            Answer::Choice { label, .. } => label.clone(),
+            Answer::Text { text } => text.clone(),
+            Answer::Cancelled => "Dismissed".into(),
+            Answer::Submitted { answers } => {
+                let said: Vec<String> = answers.iter().map(|item| item.answer.brief()).collect();
+                said.join("; ")
+            }
         }
     }
 }
@@ -119,11 +174,22 @@ fn named_option(options: &[String], text: &str, loose: bool) -> Option<usize> {
     }
 }
 
+/// One question of a batch, as it arrives from a client.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DraftQuestion {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default = "yes")]
+    pub allow_free_text: bool,
+}
+
 /// The question as it arrives from a client, before Huss numbers and checks it.
 #[derive(Debug, Deserialize)]
 pub struct Draft {
     #[serde(default)]
     pub source: String,
+    #[serde(default)]
     pub question: String,
     #[serde(default)]
     pub options: Vec<String>,
@@ -131,20 +197,105 @@ pub struct Draft {
     pub allow_free_text: bool,
     #[serde(default)]
     pub owner: Option<u64>,
+    /// Several questions asked together as a batch; empty for a single question.
+    #[serde(default)]
+    pub questions: Vec<DraftQuestion>,
+}
+
+/// What one ask turned out to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Prepared {
+    /// One question, answered and sent back at once.
+    One(Ask),
+    /// Several questions, shown one at a time with a final submit step and sent back together.
+    Batch(AskBatch),
+}
+
+impl Prepared {
+    /// The id the answer arrives under.
+    pub fn id(&self) -> u64 {
+        match self {
+            Prepared::One(ask) => ask.id,
+            Prepared::Batch(batch) => batch.id,
+        }
+    }
 }
 
 /// Number and trim `draft`, refusing what the capsule cannot show.
-pub fn prepare(draft: Draft) -> Result<Ask, String> {
-    let question: String = draft
-        .question
+pub fn prepare(draft: Draft) -> Result<Prepared, String> {
+    let source: String = draft
+        .source
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let source = clip(source, MAX_SOURCE);
+    if !draft.questions.is_empty() {
+        if !draft.question.trim().is_empty() {
+            return Err("give either question or questions, not both".into());
+        }
+        if draft.questions.len() > MAX_BATCH {
+            return Err(format!(
+                "at most {MAX_BATCH} questions are asked at once"
+            ));
+        }
+        let mut trimmed = Vec::with_capacity(draft.questions.len());
+        for item in &draft.questions {
+            trimmed.push((
+                parts(&item.question, &item.options)?,
+                item.allow_free_text,
+            ));
+        }
+        if trimmed.len() == 1 {
+            let ((question, options), allow_free_text) = trimmed.pop().expect("one question");
+            return Ok(Prepared::One(Ask {
+                id: next_id(),
+                source,
+                question,
+                options,
+                allow_free_text,
+                owner: draft.owner,
+            }));
+        }
+        let id = next_id();
+        let questions = trimmed
+            .into_iter()
+            .map(|((question, options), allow_free_text)| Ask {
+                id: next_id(),
+                source: source.clone(),
+                question,
+                options,
+                allow_free_text,
+                owner: draft.owner,
+            })
+            .collect();
+        return Ok(Prepared::Batch(AskBatch {
+            id,
+            source,
+            owner: draft.owner,
+            questions,
+        }));
+    }
+    let (question, options) = parts(&draft.question, &draft.options)?;
+    Ok(Prepared::One(Ask {
+        id: next_id(),
+        source,
+        question,
+        options,
+        allow_free_text: draft.allow_free_text,
+        owner: draft.owner,
+    }))
+}
+
+/// `question` and `options` trimmed, checked and clipped for the capsule.
+fn parts(question: &str, options: &[String]) -> Result<(String, Vec<String>), String> {
+    let question: String = question
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
     if question.is_empty() {
         return Err("the question is empty".into());
     }
-    let options: Vec<String> = draft
-        .options
+    let options: Vec<String> = options
         .iter()
         .map(|option| option.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
@@ -154,22 +305,18 @@ pub fn prepare(draft: Draft) -> Result<Ask, String> {
     if options.len() > MAX_OPTIONS {
         return Err(format!("at most {MAX_OPTIONS} options are shown"));
     }
-    let source: String = draft
-        .source
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    Ok(Ask {
-        id: next_id(),
-        source: clip(source, MAX_SOURCE),
+    Ok((
         question,
-        options: options
+        options
             .into_iter()
             .map(|option| clip(option, MAX_OPTION))
             .collect(),
-        allow_free_text: draft.allow_free_text,
-        owner: draft.owner,
-    })
+    ))
+}
+
+/// A fresh id for a card that is not an ask of its own, such as a batch's submit step.
+pub fn fresh_id() -> u64 {
+    next_id()
 }
 
 pub(crate) fn clip(text: String, max: usize) -> String {
@@ -222,13 +369,39 @@ mod tests {
             options: options.iter().map(|o| (*o).into()).collect(),
             allow_free_text: true,
             owner: None,
+            questions: Vec::new(),
+        }
+    }
+
+    fn one(draft: Draft) -> Ask {
+        match prepare(draft).unwrap() {
+            Prepared::One(ask) => ask,
+            Prepared::Batch(_) => panic!("expected one question"),
+        }
+    }
+
+    fn batch_draft(questions: &[(&str, &[&str])]) -> Draft {
+        Draft {
+            source: "Claude Code".into(),
+            question: String::new(),
+            options: Vec::new(),
+            allow_free_text: true,
+            owner: None,
+            questions: questions
+                .iter()
+                .map(|(question, options)| DraftQuestion {
+                    question: (*question).into(),
+                    options: options.iter().map(|o| (*o).into()).collect(),
+                    allow_free_text: true,
+                })
+                .collect(),
         }
     }
 
     #[test]
     fn prepare_trims_and_numbers_questions() {
-        let a = prepare(draft("  Which  profile? ", &[" Work ", "Personal"])).unwrap();
-        let b = prepare(draft("Another?", &[])).unwrap();
+        let a = one(draft("  Which  profile? ", &[" Work ", "Personal"]));
+        let b = one(draft("Another?", &[]));
         assert_eq!(a.question, "Which profile?");
         assert_eq!(a.options, ["Work", "Personal"]);
         assert_eq!(a.source, "Claude Code");
@@ -244,19 +417,49 @@ mod tests {
         assert!(prepare(draft("Pick", &["1", "2", "3", "4", "5"])).is_err());
         // A question is never cut short: the card wraps it and scrolls if it is very long.
         let long = "word ".repeat(100);
-        let ask = prepare(draft(&long, &[])).unwrap();
+        let ask = one(draft(&long, &[]));
         assert_eq!(ask.question, long.trim());
         assert_eq!(ask.question.chars().count(), 499);
         // Option labels stay short.
         let option = "x".repeat(MAX_OPTION + 10);
-        let ask = prepare(draft("Pick", &[&option])).unwrap();
+        let ask = one(draft("Pick", &[&option]));
         assert_eq!(ask.options[0].chars().count(), MAX_OPTION);
         assert!(ask.options[0].ends_with('…'));
     }
 
     #[test]
+    fn a_batch_of_questions_has_its_own_id_and_no_submit_for_one() {
+        // One question passed as a batch is just a question, answered at once.
+        assert!(matches!(
+            prepare(batch_draft(&[("Which?", &["A", "B"])])).unwrap(),
+            Prepared::One(Ask { ref options, .. }) if options == &["A", "B"]
+        ));
+        let Prepared::Batch(batch) =
+            prepare(batch_draft(&[("Which?", &["A"]), ("Why?", &[])])).unwrap()
+        else {
+            panic!("expected a batch");
+        };
+        assert_eq!(batch.source, "Claude Code");
+        assert_eq!(batch.questions.len(), 2);
+        assert_eq!(batch.questions[0].question, "Which?");
+        assert_eq!(batch.questions[1].question, "Why?");
+        assert_ne!(batch.questions[0].id, batch.questions[1].id);
+        assert_ne!(batch.id, batch.questions[0].id);
+        assert_eq!(batch.questions[0].source, "Claude Code");
+        // Both forms together, too many questions and an empty one are refused.
+        let both = Draft {
+            question: "Which?".into(),
+            ..batch_draft(&[("Which?", &[]), ("Why?", &[])])
+        };
+        assert!(prepare(both).is_err());
+        let many: Vec<(&str, &[&str])> = (0..=MAX_BATCH).map(|_| ("Pick?", &[][..])).collect();
+        assert!(prepare(batch_draft(&many)).is_err());
+        assert!(prepare(batch_draft(&[("Which?", &["A"]), (" ", &[])])).is_err());
+    }
+
+    #[test]
     fn words_that_name_an_option_pick_it() {
-        let mut ask = prepare(draft("Run it?", &["Allow once", "Deny"])).unwrap();
+        let mut ask = one(draft("Run it?", &["Allow once", "Deny"]));
         let picked = |ask: &Ask, text: &str| match ask.answer_in_words(text.into()) {
             Some(Answer::Choice { index, .. }) => Some(index),
             _ => None,
@@ -290,7 +493,7 @@ mod tests {
 
     #[test]
     fn an_answer_resolves_only_once() {
-        let ask = prepare(draft("Pick", &["one", "two"])).unwrap();
+        let ask = one(draft("Pick", &["one", "two"]));
         let rx = wait_for(ask.id);
         resolve(
             ask.id,
@@ -329,5 +532,28 @@ mod tests {
             "The user answered: the second one"
         );
         assert!(Answer::Cancelled.describe().contains("dismissed"));
+        let submitted = Answer::Submitted {
+            answers: vec![
+                Answered {
+                    question: "Which browser?".into(),
+                    answer: Answer::Choice {
+                        index: 1,
+                        label: "Safari".into(),
+                    },
+                },
+                Answered {
+                    question: "Which profile?".into(),
+                    answer: Answer::Text {
+                        text: "work".into(),
+                    },
+                },
+            ],
+        };
+        let text = submitted.describe();
+        assert!(text.contains("Which browser?"));
+        assert!(text.contains("chose option 1: Safari"));
+        assert!(text.contains("Which profile?"));
+        assert!(text.contains("answered: work"));
+        assert_eq!(submitted.brief(), "Safari; work");
     }
 }

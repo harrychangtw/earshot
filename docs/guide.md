@@ -9,7 +9,8 @@ Everything Huss does, in detail. To install it, see the [README](../README.md).
   dictation, even while a reply or a question is on the capsule.
 - **Hold right Shift** to speak to the director: a voice command, or a spoken answer while a
   question is showing (see [Voice commands](#voice-commands)).
-- **Tap right Shift twice** to type to the director instead (see [Typing to the director](#typing-to-the-director)).
+- **Tap right Shift twice** to type to the director instead (see [Typing to the director](#typing-to-the-director)). While the
+  live monitor runs, this gives it a context instead.
 - **Tap right Option twice** to start the live monitor, and twice again to finish it (see
   [Live monitor](#live-monitor)).
 - Right Option with another modifier or a click already held still works as a modifier and records
@@ -65,7 +66,10 @@ box with the keyboard in it. The app you were in stays in front.
 - Hold **right Option** to dictate into the box: the waveform shows in it, where the words will land.
   Right Shift is an ordinary Shift key in it.
 - With `[autocomplete] enabled = true` in the settings, a short pause in typing brings a grey
-  suggestion for the next few words, from the quick model in `[autocomplete]`. **Tab** or **Right
+  suggestion for the next few words, from the quick model in `[autocomplete]`. The suggestion also
+  sees where you are (the app and window in front, the field with the keyboard, what is selected
+  and the text in view), from the last reading Huss made, cut short; password fields and password
+  apps are never read. **Tab** or **Right
   arrow** takes it, and **Esc**, typing on or moving the caret clears it. Nothing shows if the
   request fails or takes longer than 2 seconds.
 
@@ -87,12 +91,51 @@ into a waveform. Tap twice again to finish.
   question, a fact, or what a term means. If so it shows on the capsule in one or two sentences, above
   the bars, which go on, and goes away by itself. Mostly it stays quiet. An answer comes about a second and a half after the
   question.
+- **You can see that it has fired.** When a question is heard, also a request such as "tell us about it", the
+  capsule opens a row above the bars at once that says **Answering:** and the question. About a second later the
+  answer unfolds below the question, which stays above it in grey. If an earlier answer is still up, that stays, and the small line below
+  the bars says it instead. When the model has nothing to say to the question, the row closes again. What is
+  not a question is sent to the model as well, without a sign: it may still bring up an answer.
+- **It finds the context first.** Before each question to the model, Huss reads where you are: the app in
+  front, its window's title, the address of the page or document, the field with the keyboard, what is
+  selected, the text in view and the names of other windows you can see. The model has to say which of
+  these the words are about (or that it is none of them) before it answers, so "what does this
+  error mean" or "how much is the second one" is about what is in front of you. If the words are about
+  something that is not in that text, such as a chart, it asks for a picture. Reading a window
+  takes about a tenth of a second, and at most about a second the first time in a browser or an
+  Electron app, which is asked then to describe its pages to assistive apps and goes on doing so until
+  it quits. `read_window = false` under `[monitor]` turns this off.
+- **Give it a context.** While it runs, tap **right Shift** twice: the box to type in opens on the capsule for
+  the monitor instead of the director. Type a folder, a file or a note, one to a line (Shift + Return
+  starts a new line), and press Return. It goes with every question from then on, and with the summary.
+  - A **folder** is a path, the name or alias of a project as in a [voice command](#voice-commands), or
+    a folder right under one of the `roots`. Huss reads its `CONTEXT.md`, `README.md` and `AGENTS.md`
+    (`CLAUDE.md` if there is no `AGENTS.md`), or its first four `.md` and `.txt` files if it has none of these, and
+    the names of what is in it.
+  - A **file** is a path, also from a project's name on (`huss/docs/guide.md`). Plain text, PDF,
+    Word, RTF, OpenDocument and HTML can be read; a scanned PDF has no text.
+  - **Anything else is a note**, such as "this meeting is about the final report", and is taken as your
+    own words. A path where nothing is, or a file without text, is reported and left out.
+  - The box always holds the whole context. Tap twice again to change it: what is there is selected, so
+    typing replaces it and Right arrow goes on from it. Sent empty, it takes the context away. Esc
+    closes the box and changes nothing.
+  - Everything together is cut to 16,000 bytes, about four thousand tokens. Files are read once, when
+    you press Return: send the same again to read them anew.
+  - The capsule names what is attached in a small line below the bars, with an icon for a folder, a file, a
+    note or several of them, until you finish the monitor.
+    With the pointer on the capsule it says how to add or change it.
+  - Holding right Shift still talks to the director, and **Message director** in the menu still
+    types to it. With a question or a reply on show, two taps answer that.
 - **When you finish**, the reply card shows a short summary: the points, decisions, things for you to
   do and questions left open.
-- **What leaves this Mac:** speech is transcribed here. The transcript goes to the
-  model and server you set in `[monitor]`. A picture of the screen goes along only when the model says that it cannot
-  answer without one, and never has Huss in it. The sound is never sent.
-- **What is kept:** nothing. Sound, transcript and pictures stay in memory and go when the monitor is
+- **What leaves this Mac:** speech is transcribed here. The transcript and the
+  text of the window in front go to the model and server you set in `[monitor]`, and so does the text of
+  what you attach as context. A picture of the
+  screen goes along only when the model says that it cannot answer without one, and never has Huss in it.
+  The sound is never sent. Left out of the text: password fields, everything while a password is being typed, the
+  windows of password apps (1Password, Passwords, Bitwarden, Keychain Access, KeePassXC, Dashlane), and
+  the query of an address.
+- **What is kept:** nothing. Sound, transcript, context and pictures stay in memory and go when the monitor is
   done.
 - **Screen shares:** while the monitor runs, and until its summary is closed, everything of
   Huss's but the menu-bar icon is left out of screen shares and recordings. This asks macOS to
@@ -104,7 +147,8 @@ into a waveform. Tap twice again to finish.
 - Without headphones the microphone hears the speakers as well. Huss leaves out what it has just
   heard the Mac play, going by the words.
 - Speech is best understood in English. Hearing what the Mac plays needs macOS 14.2.
-- `huss listen SECONDS` runs the monitor in a terminal and prints what it hears and answers.
+- `huss listen SECONDS` runs the monitor in a terminal and prints what it hears and answers, and where
+  it found the context. `huss where [SECONDS]` prints what it would read of the window in front.
 
 ## Voice commands
 
@@ -147,7 +191,9 @@ types its capital.
   up, and leaving starts the 15 seconds over; scrolling or answering it starts them over too;
   typing elsewhere does not. Hold **right Shift** to answer it aloud; it stays up while
   you do. Right Option always dictates instead, and leaves the reply up. Only Esc is kept from the app you are in. A short line
-  that asks nothing goes away by itself.
+  that asks nothing goes away by itself. Text on the card can be selected with the mouse: letting go
+  copies what you selected. Links in a reply (an address written out, or a Markdown link) are
+  underlined and open in the default browser when clicked.
 - **Memory:** `memory.json` in `~/Library/Application Support/huss` keeps notes you ask for
   ("remember that the dashboard is …", "forget that") and counts the apps, sites, projects and
   scripts your commands open, the recent ones more. Of an address only the site is kept. The
@@ -157,16 +203,16 @@ types its capital.
   `ask_user` tool with a question and up to four short options, each a label of a few words (under
   about 40 characters) with the context in the question text; the card always shows the whole
   question, wrapping it onto more lines and scrolling if it is very long, and long labels wrap onto
-  more lines too. The capsule expands into a question card, and you answer either by pressing **1–4** (or moving with the arrow keys and pressing
+  more lines too. The capsule expands into a question card, and you answer either by pressing **1–4** (or moving the highlight with **Up/Down** and pressing
   Enter), by holding **right Shift** to record a spoken answer (the card shows the dictation bars), by pressing **Esc** to dismiss
-  it, or by scrolling down on the card. A spoken answer is transcribed locally and returned to the asking session as text. Questions
+  it, or by opening the box to type in. A spoken answer is transcribed locally and returned to the asking session as text. For several questions, `ask_user` takes a `questions` batch: one card per question, its place shown like **2 of 5** at the top right, and a final **Submit** step that lists every answer. Choosing an option moves on to the next card. **Left/Right** arrow keys, or a two-finger **swipe left/right** over the card, go back to the previous question and forward again, restoring the answer already given so it can be revised; the submit step stays reachable after revising. Nothing is sent back until **Submit** is chosen (or **1**/Enter); submitting while a question is unanswered goes back to it. **Esc** dismisses the whole batch. Questions
   from several sessions queue and show one at a time; each answer goes back to the session that
   asked. Right Shift while a question is showing answers it by voice; right Option always
   dictates plain text, even while a question is showing. Both the
   director and its sessions are encouraged to ask, and Claude's own `AskUserQuestion` is off for
   them, so no question waits in a window you do not see. When one needs a permission, the capsule
   asks that too, with **Allow once** and **Deny**; one too long to show whole, or a file change, is
-  left to its window and a report says so. The number keys and Return go to the app in front while
+  left to its window and a report says so. The number keys, Return and Left/Right go to the app in front while
   you are in the middle of typing there, and answer once you pause. A session whose question was up
   when Huss quit, for an update say, asks it again when Huss is back; a question whose session
   has gone leaves the capsule.
@@ -203,12 +249,21 @@ types its capital.
   a session marked starting or working goes away without its hooks reporting, Huss marks the
   session ended, ends its dot as failed, and wakes the director once with a notice that it closed
   without reporting; this
-  is checked whenever sessions are listed and every 30 seconds while one is open. Records from an
+  is checked whenever sessions are listed and every 30 seconds while one is open. A one-shot task
+  whose pane is gone or lingers after its process ends, and whose hooks did not report its stop,
+  is finished from the final answer in its transcript instead. Records from an
   earlier run of Huss are marked ended silently. Ask "how are the sessions doing"
   or "tell the tally session to run the tests": the director has `list_sessions`, `read_session`
-  and `message_session`. It also sees any other Claude in tmux, by its screen only. What each
+  and `message_session`. It also sees any other Claude in tmux, by its screen only. Claude Code's
+  stderr diagnostics, such as `[claude-code:unrecognized_model]`, are left out of what a session
+  is read to have shown or said. What each
   session was asked and said last is kept in `sessions` in `~/Library/Application Support/huss`
-  until a day after it closes.
+  until a day after it closes. Diagnostic messages (errors, timings, microphone changes) go to
+  `huss.log` in the same folder; dictated sound and text are never written there.
+- **Finding what you mean:** for a command about what is in front of you ("fix this", "reply to that"),
+  the director calls `find_context` first. It returns what the live monitor reads of the window in front
+  (see [Live monitor](#live-monitor)), and the director settles which app, page, selection or project
+  you mean from that, looks closer or asks if it is not there, and passes it on to a session it starts.
 - **Telling you what it did:** after each action the director calls `report_status` with one short
   line. A small circle appears below the pill, with a ring that runs out over 15 seconds. Point at
   the circle to hold the ring and read the line; click it to dismiss it. Several reports stand in a row. A dot that lasts stands under
@@ -230,7 +285,11 @@ types its capital.
   1.4 or newer, a new window opens in the running Ghostty (matching Cmd+N); if Ghostty is not
   running (or does not support AppleScript), Huss launches it. Launched
   sessions also get Huss's MCP server and are encouraged to call `ask_user`, so they can ask you
-  directly while they run. When Claude asks whether it may trust the project folder, Huss answers
+  directly while they run. A session can also choose its model: `start_claude_session` takes an
+  optional `model` argument, which replaces any `--model` in `claude_command` for that session.
+  On Claude Roost, `kimi-k3.1-pro` (and its `-low`, `-high` and `-max` variants) is available,
+  and the director is told it is notably stronger at web work so it picks it for web-heavy tasks.
+  When Claude asks whether it may trust the project folder, Huss answers
   yes for the session it has just started there with the tmux launcher.
 - **Google AI Mode search:** "search AI Mode for …" opens a new tab at
   `https://www.google.com/search?udm=50&q=<query>`.
@@ -296,8 +355,10 @@ types its capital.
   Another command is typed into the director's window at once, where Claude Code queues it like any
   message you send while it works: it goes into the turn under way at the next step, or becomes the
   next turn. The typed message carries a short tag such as `[command 7]`, and the director calls
-  `answer_command` for it once dealt with; until it is typed, a queued command is a row with
-  a dashed outline below the director's latest steps. Click the row to send what waits now. Its own
+  `answer_command` for it once dealt with; until Claude takes it from its queue, a command is a row
+  with a dashed outline below the director's latest steps. Click the row to send what waits now. One
+  that got lost on the way is sent again after the turn, and one that Claude never took, because you
+  took it back in the window or the window closed, ends as a failed circle that says so. Its own
   answer (or the turn's reply if the director did not answer it) comes as a circle below the pill. A
   long answer opens the reply card once the capsule is free. If the window is showing a
   question of Claude's, the command waits until that is answered.
@@ -368,6 +429,7 @@ huss download                 # the speech model, once, 1.83 GB
 huss transcribe FILE.wav...   # 16 kHz mono 16-bit: name, milliseconds, text
 huss bench FILE.wav [RUNS]    # release to inserted text, in a window of its own
 huss listen SECONDS           # the live monitor, with its transcript, in the terminal
+huss where [SECONDS]          # what Huss reads of the window in front, that many seconds from now
 huss mcp                      # MCP server on stdio that bridges to the running Huss app
 huss preview question+type    # shows one state of the capsule, beside the running app
 ```

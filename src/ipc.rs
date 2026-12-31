@@ -199,6 +199,14 @@ fn answer(request: Request, context: &Context, gone: &dyn Fn() -> bool) -> Respo
             Response::ok(id, json!({}))
         }
         "status" => Response::ok(id, crate::doctor::status()),
+        // What is on the screen is for the director, not for any program that finds the socket.
+        "where" if !context.director.is(token(&request.params)) => {
+            Response::error(id, "only Huss's director can see where the user is".into())
+        }
+        "where" => match crate::locate::here() {
+            Ok(place) => Response::ok(id, json!({ "place": place.describe() })),
+            Err(e) => Response::error(id, e),
+        },
         "check_sessions" => {
             sessions::check(&context.director, &context.events);
             Response::ok(id, json!({}))
@@ -225,11 +233,27 @@ fn ask(params: Value, context: &Context, gone: &dyn Fn() -> bool) -> Result<Valu
         .current()
         .filter(|_| context.director.is(token(&params)));
     let draft: Draft = serde_json::from_value(params).map_err(|e| format!("bad ask: {e}"))?;
-    let mut ask = ask::prepare(draft)?;
-    ask.owner = owner;
-    let rx = ask::wait_for(ask.id);
-    if context.events.send(Event::Ask(ask.clone())).is_err() {
-        ask::forget(ask.id);
+    let prepared = match ask::prepare(draft)? {
+        ask::Prepared::One(mut ask) => {
+            ask.owner = owner;
+            ask::Prepared::One(ask)
+        }
+        ask::Prepared::Batch(mut batch) => {
+            batch.owner = owner;
+            for question in &mut batch.questions {
+                question.owner = owner;
+            }
+            ask::Prepared::Batch(batch)
+        }
+    };
+    let id = prepared.id();
+    let rx = ask::wait_for(id);
+    let sent = match prepared {
+        ask::Prepared::One(ask) => context.events.send(Event::Ask(ask)),
+        ask::Prepared::Batch(batch) => context.events.send(Event::AskBatch(batch)),
+    };
+    if sent.is_err() {
+        ask::forget(id);
         return Err("Huss is not receiving events".into());
     }
     loop {
@@ -238,8 +262,8 @@ fn ask(params: Value, context: &Context, gone: &dyn Fn() -> bool) -> Result<Valu
             Err(RecvTimeoutError::Disconnected) => return Err("the question was dropped".into()),
             // Nobody would hear the answer: do not let the user give it.
             Err(RecvTimeoutError::Timeout) if gone() => {
-                ask::forget(ask.id);
-                let _ = context.events.send(Event::AskGone(ask.id));
+                ask::forget(id);
+                let _ = context.events.send(Event::AskGone(id));
                 return Err("whoever asked is gone".into());
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -712,6 +736,65 @@ mod tests {
         drop(client);
         assert_eq!(incoming.recv(), Ok(Event::AskGone(ask.id)));
         assert!(!ask::pending().lock().unwrap().contains_key(&ask.id));
+        let _ = handler.join();
+    }
+
+    #[test]
+    fn a_batch_of_questions_goes_to_the_capsule_and_its_answers_come_back_together() {
+        let (events, incoming) = channel();
+        let (commands, _jobs) = channel();
+        let context = Context {
+            events,
+            commands,
+            director: director::Link::idle("token"),
+        };
+        let (client, server) = UnixStream::pair().unwrap();
+        let handler = std::thread::spawn(move || handle(server, context));
+        let line = json!({
+            "id": 1,
+            "method": "ask",
+            "params": {
+                "questions": [
+                    { "question": "Browser?", "options": ["Safari", "Zen"] },
+                    { "question": "Why?" }
+                ]
+            }
+        });
+        (&client).write_all(format!("{line}\n").as_bytes()).unwrap();
+        let Ok(Event::AskBatch(batch)) = incoming.recv() else {
+            panic!("a batch");
+        };
+        assert_eq!(batch.questions.len(), 2);
+        assert_ne!(batch.questions[0].id, batch.questions[1].id);
+        // Nothing goes back until the user submits every answer together.
+        assert!(incoming.recv_timeout(2 * RETRY).is_err());
+        let submitted = Answer::Submitted {
+            answers: vec![
+                ask::Answered {
+                    question: "Browser?".into(),
+                    answer: Answer::Choice {
+                        index: 1,
+                        label: "Safari".into(),
+                    },
+                },
+                ask::Answered {
+                    question: "Why?".into(),
+                    answer: Answer::Text {
+                        text: "because".into(),
+                    },
+                },
+            ],
+        };
+        ask::resolve(batch.id, submitted.clone());
+        let mut reply = String::new();
+        {
+            let mut reader = BufReader::new(&client);
+            reader.read_line(&mut reply).unwrap();
+        }
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(answer_of(&reply["result"]).unwrap(), submitted);
+        drop(client);
         let _ = handler.join();
     }
 

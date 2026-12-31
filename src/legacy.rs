@@ -2,6 +2,7 @@
 //! first time Huss opens, and the Claude sessions that were started under the old name go on
 //! reaching the app until they end.
 
+use crate::hlog;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
@@ -75,7 +76,7 @@ fn rename(parent: &Path) -> Result<(), String> {
     std::fs::rename(&old, &new)
         .map_err(|e| format!("could not move {} to {}: {e}", old.display(), new.display()))?;
     if let Err(e) = symlink("huss", &old) {
-        eprintln!("huss: no link left at {}: {e}", old.display());
+        hlog!("no link left at {}: {e}", old.display());
     }
     Ok(())
 }

@@ -33,6 +33,7 @@ still talking. A change that makes dictation noticeably slower does not go in.
 | Hold **right Shift** | give the director a command, or answer its question |
 | Tap **right Shift** twice | type to the director instead |
 | Tap **right Option** twice | start or finish the live monitor |
+| Tap **right Shift** twice while it runs | give the monitor a folder, a file or a note as context |
 
 **Esc** cancels.
 
@@ -108,7 +109,7 @@ see [AGENTS.md](AGENTS.md#working-on-the-code).
 | --- | --- | --- |
 | Dictation | everything | nothing |
 | Director | the sound | the text of your command, and what Claude reads to carry it out, to the Claude service you use |
-| Live monitor | the sound | the transcript, and a picture of the screen when an answer needs one, to the server you set; nothing until you set one |
+| Live monitor | the sound | the transcript, the context you attach, and a picture of the screen when an answer needs one, to the server you set; nothing until you set one |
 | Suggestions | | what you are typing to the director, to the server you set; off by default |
 
 There is no telemetry. Dictated sound and text are not saved to disk.

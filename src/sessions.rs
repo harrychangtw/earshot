@@ -11,6 +11,7 @@ use crate::session::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::sync::Mutex;
@@ -84,6 +85,8 @@ const TASK_LISTED: usize = 160;
 /// The most of a session's screen that is read, in lines.
 const LINES: u64 = 60;
 const MAX_LINES: u64 = 400;
+/// How much of the end of a transcript is read to find its last answer.
+const REPLY_TAIL: u64 = 1024 * 1024;
 
 /// When this run of Huss opened, so records from an earlier run are marked ended silently.
 static RUN_STARTED: AtomicU64 = AtomicU64::new(0);
@@ -141,6 +144,9 @@ struct Record {
     ended: bool,
     /// It has a pane in tmux, and is over once that is gone.
     tmux: bool,
+    /// It was started as a one-shot task (`-p`): it answers once and its process ends.
+    #[serde(default)]
+    oneshot: bool,
     /// The tmux pane it was started in, when it was marked there.
     pane: String,
     /// The director has already been told it closed without reporting.
@@ -186,8 +192,14 @@ fn now() -> u64 {
 }
 
 /// Notes a session about to start in `folder` and returns its id.
-pub fn begin(project: &str, path: &Path, task: Option<&str>, tmux: bool) -> Result<String, String> {
-    begin_in(&folder(), project, path, task, tmux)
+pub fn begin(
+    project: &str,
+    path: &Path,
+    task: Option<&str>,
+    tmux: bool,
+    oneshot: bool,
+) -> Result<String, String> {
+    begin_in(&folder(), project, path, task, tmux, oneshot)
 }
 
 fn begin_in(
@@ -196,6 +208,7 @@ fn begin_in(
     path: &Path,
     task: Option<&str>,
     tmux: bool,
+    oneshot: bool,
 ) -> Result<String, String> {
     let slug = crate::command::tmux_session_name(project).to_lowercase();
     let id = (1..)
@@ -208,6 +221,7 @@ fn begin_in(
         folder: path.to_owned(),
         task: task.unwrap_or_default().to_owned(),
         tmux,
+        oneshot,
         started: now(),
         updated: now(),
         ..Record::default()
@@ -268,7 +282,78 @@ fn save(dir: &Path, record: &Record) -> Result<(), String> {
 }
 
 fn load(path: &Path) -> Option<Record> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    let mut record: Record = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    // Records saved before diagnostics were filtered may still carry one.
+    if record.said.lines().any(is_diagnostic) {
+        record.said = without_diagnostics(&record.said).trim().to_owned();
+    }
+    Some(record)
+}
+
+/// Whether `line` is a diagnostic Claude Code writes to stderr, such as
+/// `[claude-code:unrecognized_model] {...}`. Print mode writes these beside its answer, and tmux
+/// shows them in the same pane.
+pub(crate) fn is_diagnostic(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("[claude-code:")
+        .is_some_and(|rest| rest.contains(']'))
+}
+
+/// `text` without Claude Code's diagnostic lines.
+pub(crate) fn without_diagnostics(text: &str) -> String {
+    text.lines()
+        .filter(|line| !is_diagnostic(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text of the last assistant message in the transcript at `path`, when it is the answer that
+/// ends its turn: it has words and asks for no tool. `None` when the turn ended in a tool call or
+/// the transcript cannot be read.
+fn last_reply(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(REPLY_TAIL);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // A tail that starts in the middle of a line starts with a broken one.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    for line in lines.into_iter().rev() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("assistant")
+            || entry.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let Some(content) = entry["message"]["content"].as_array() else {
+            continue;
+        };
+        let asks_for_tool = content
+            .iter()
+            .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"));
+        if asks_for_tool {
+            return None;
+        }
+        let said: Vec<&str> = content
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect();
+        let said = without_diagnostics(&said.join("\n"));
+        let said = said.trim();
+        return (!said.is_empty()).then(|| said.to_owned());
+    }
+    None
 }
 
 /// The project of the session this process runs in, when the director started it.
@@ -563,9 +648,37 @@ fn reap(dir: &Path, panes: &[Pane], since: u64, now: u64) -> (Vec<String>, Vec<(
         };
         if record.ended
             || record.closed_told
-            || !record.tmux
             || !matches!(record.state, State::Starting | State::Working)
-            || has_pane(&record, panes)
+        {
+            continue;
+        }
+        // A one-shot task answers once and its process ends. If its hooks never said so (its
+        // pane is gone, or it lingers after the process let go of it), its transcript still holds
+        // the answer: finish it from there.
+        let live_pane = has_pane(&record, panes);
+        if record.oneshot
+            && (!live_pane || !transcript_fresh(&record, now))
+            && let Some(reply) = last_reply(&record.transcript)
+        {
+            record.state = State::Done;
+            record.said = clip(&reply, SAID);
+            record.ended = true;
+            record.updated = now;
+            let told = record.started >= since;
+            if told {
+                record.closed_told = true;
+            }
+            if save(dir, &record).is_err() {
+                continue;
+            }
+            ended.push(record.id.clone());
+            if told && let Some(note) = notice(&record) {
+                notices.push((record.id.clone(), note));
+            }
+            continue;
+        }
+        if !record.tmux
+            || live_pane
             || transcript_fresh(&record, now)
             || now.saturating_sub(record.updated) < GRACE
         {
@@ -702,7 +815,14 @@ fn take(record: &mut Record, event: &Value) -> Option<String> {
         }
         "Stop" => {
             record.state = State::Done;
-            record.said = clip(field("last_assistant_message").trim(), SAID);
+            let said = without_diagnostics(field("last_assistant_message"));
+            let said = said.trim();
+            if said.is_empty() {
+                let reply = last_reply(&record.transcript).unwrap_or_default();
+                record.said = clip(&reply, SAID);
+            } else {
+                record.said = clip(said, SAID);
+            }
             let line = first_line(&record.said);
             let goes_on = event["background_tasks"]
                 .as_array()
@@ -722,7 +842,8 @@ fn take(record: &mut Record, event: &Value) -> Option<String> {
             record.state = State::Failed;
             let why = [field("error_details"), field("error")]
                 .into_iter()
-                .map(one_line)
+                .map(without_diagnostics)
+                .map(|why| one_line(&why))
                 .find(|why| !why.is_empty())
                 .unwrap_or_else(|| "Claude could not answer".into());
             record.said = clip(&why, SAID);
@@ -988,12 +1109,24 @@ pub fn call(name: &str, arguments: &Value) -> Result<String, String> {
                 }
                 (None, Some(message)) => {
                     director::type_into(&tmux, &pane.pane, message)?;
-                    Ok("Sent.".into())
+                    Ok(typed(record.map(|record| record.state)).into())
                 }
                 (None, None) => Err("message is required".into()),
             }
         }
         _ => Err(format!("unknown tool {name}")),
+    }
+}
+
+/// What the director is told of a message typed into a session that was in `state`. One at work has
+/// not got it yet: Claude queues it.
+fn typed(state: Option<State>) -> &'static str {
+    match state {
+        Some(State::Starting | State::Working) => {
+            "Queued, not taken up yet: the session is at work, and takes the message at its next \
+             step or when this turn ends. Do not tell the user that it has it already."
+        }
+        _ => "Sent.",
     }
 }
 
@@ -1026,18 +1159,24 @@ fn find<'a>(
     }
 }
 
-/// The last `lines` lines of what `pane` shows, without the blank ones.
+/// The last `lines` lines of what `pane` shows, without the blank ones or Claude Code's
+/// diagnostics.
 fn screen(tmux: &Path, pane: &str, lines: u64) -> Option<String> {
     let mut command = Process::new(tmux);
     let start = format!("-{lines}");
     command.args(["capture-pane", "-p", "-J", "-S", &start, "-t", pane]);
-    let said = output(command)?;
+    Some(screen_text(&output(command)?, lines))
+}
+
+/// The last `lines` lines of captured pane `said`, without the blank ones or Claude Code's
+/// diagnostics.
+fn screen_text(said: &str, lines: u64) -> String {
     let all: Vec<_> = said
         .lines()
         .map(str::trim_end)
-        .filter(|line| !line.is_empty())
+        .filter(|line| !line.trim().is_empty() && !is_diagnostic(line))
         .collect();
-    Some(all[all.len().saturating_sub(lines as usize)..].join("\n"))
+    all[all.len().saturating_sub(lines as usize)..].join("\n")
 }
 
 /// Whether `screen` shows a question of Claude's with numbered choices, where Enter picks one.
@@ -1056,6 +1195,178 @@ pub fn asks(screen: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_to_a_session_at_work_is_queued_and_not_sent() {
+        assert!(typed(Some(State::Working)).starts_with("Queued"));
+        assert!(typed(Some(State::Starting)).starts_with("Queued"));
+        assert_eq!(typed(Some(State::Waiting)), "Sent.");
+        assert_eq!(typed(None), "Sent.");
+    }
+
+    /// Writes a transcript of `entries` called `name` in `dir`, returning its path.
+    fn transcript(dir: &Path, name: &str, entries: &[Value]) -> String {
+        let path = dir.join(name);
+        let text = entries
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn claude_code_diagnostics_are_not_an_answer_or_a_screen() {
+        let diag = r#"[claude-code:unrecognized_model] {"model":"deepseek-v4.1-flash","query_source":"sdk"}"#;
+        assert!(is_diagnostic(diag));
+        assert!(is_diagnostic(&format!("  {diag}")));
+        assert!(!is_diagnostic("ok"));
+        assert!(!is_diagnostic("[claude-code] no colon"));
+        let pane = format!("ok\n{diag}\nAll done.\n");
+        assert_eq!(screen_text(&pane, 60), "ok\nAll done.");
+        let dir = std::env::temp_dir().join(format!("huss-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let final_transcript = transcript(
+            &dir,
+            "answer.jsonl",
+            &[
+                json!({"type": "assistant", "message": {"content": [
+                    {"type": "text", "text": "Checking."},
+                    {"type": "tool_use", "name": "Bash"}
+                ]}}),
+                json!({"type": "assistant", "message": {"content": [
+                    {"type": "text", "text": "Merged PR #113."}
+                ]}}),
+                json!({"type": "system", "subtype": "stop_hook_summary"}),
+            ],
+        );
+        let mut r = record();
+        let mut stop = event("Stop");
+        stop["transcript_path"] = final_transcript.clone().into();
+        stop["last_assistant_message"] = diag.into();
+        let line = take(&mut r, &stop).unwrap();
+        assert_eq!(r.said, "Merged PR #113.");
+        assert!(line.contains("Merged PR #113.") && !line.contains("unrecognized"));
+        // A diagnostic beside the hook's real message is dropped line by line.
+        let mut beside = event("Stop");
+        beside["last_assistant_message"] = format!("All good.\n{diag}").into();
+        let mut r = record();
+        take(&mut r, &beside);
+        assert_eq!(r.said, "All good.");
+        // StopFailure never repeats a diagnostic as why it stopped.
+        let mut failed = event("StopFailure");
+        failed["error"] = diag.into();
+        let mut r = record();
+        take(&mut r, &failed);
+        assert_eq!(r.said, "Claude could not answer");
+        // A last assistant message that asks for a tool is not the final answer yet.
+        let tool_only = transcript(
+            &dir,
+            "tool.jsonl",
+            &[json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Bash"}
+            ]}})],
+        );
+        assert_eq!(last_reply(&tool_only), None);
+        assert_eq!(last_reply(&final_transcript).as_deref(), Some("Merged PR #113."));
+        // A record saved before the filter existed does not carry the diagnostic on.
+        let saved = Record {
+            said: format!("All good.\n{diag}"),
+            ..record()
+        };
+        save(&dir, &saved).unwrap();
+        assert_eq!(load(&dir.join("tally-1.json")).unwrap().said, "All good.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_oneshot_session_finishes_from_its_transcript_when_its_pane_is_gone_or_lingers() {
+        let dir = std::env::temp_dir().join(format!("huss-oneshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let since = now();
+        let answer = json!({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "Merged PR #113."}
+        ]}});
+        // Its pane is gone and no Stop hook came: the transcript's last answer finishes it.
+        let id =
+            begin_in(&dir, "canopy", Path::new("/dev/canopy"), Some("go"), true, true).unwrap();
+        let one = transcript(&dir, "one.jsonl", std::slice::from_ref(&answer));
+        let mut r = load(&dir.join(format!("{id}.json"))).unwrap();
+        assert!(r.oneshot);
+        take(
+            &mut r,
+            &json!({"hook_event_name": "UserPromptSubmit", "transcript_path": one}),
+        );
+        save(&dir, &r).unwrap();
+        let (ended, notices) = reap(&dir, &[], since, now());
+        assert_eq!(ended, vec![id.clone()]);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].1.contains("finished its turn"), "{}", notices[0].1);
+        assert!(notices[0].1.contains("Merged PR #113."));
+        let done = load(&dir.join(format!("{id}.json"))).unwrap();
+        assert_eq!((done.state, done.ended), (State::Done, true));
+        assert_eq!(done.said, "Merged PR #113.");
+        assert_eq!(state_at(&dir, &id), Some(DotState::Done));
+        // Its pane lingers: while the transcript is fresh it may still be at work; once quiet,
+        // its final answer finishes it too.
+        let id2 =
+            begin_in(&dir, "canopy", Path::new("/dev/canopy"), Some("go"), true, true).unwrap();
+        let two = transcript(&dir, "two.jsonl", std::slice::from_ref(&answer));
+        let mut r2 = load(&dir.join(format!("{id2}.json"))).unwrap();
+        r2.pane = "%9".into();
+        take(
+            &mut r2,
+            &json!({"hook_event_name": "UserPromptSubmit", "transcript_path": two}),
+        );
+        save(&dir, &r2).unwrap();
+        let panes = [pane("%9", &id2)];
+        assert_eq!(
+            reap(&dir, &panes, since, now()),
+            (Vec::new(), Vec::new()),
+            "a fresh transcript with a pane still working"
+        );
+        let old = SystemTime::now() - Duration::from_secs(GRACE + 10);
+        std::fs::File::options()
+            .write(true)
+            .open(&two)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let (ended, notices) = reap(&dir, &panes, since, now());
+        assert_eq!(ended, vec![id2.clone()]);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].1.contains("finished its turn"));
+        let done = load(&dir.join(format!("{id2}.json"))).unwrap();
+        assert_eq!((done.state, done.ended), (State::Done, true));
+        // A two-way session that closed without reporting is still told as such.
+        let id3 =
+            begin_in(&dir, "canopy", Path::new("/dev/canopy"), Some("go"), true, false).unwrap();
+        let three = transcript(&dir, "three.jsonl", std::slice::from_ref(&answer));
+        let mut r3 = load(&dir.join(format!("{id3}.json"))).unwrap();
+        take(
+            &mut r3,
+            &json!({"hook_event_name": "UserPromptSubmit", "transcript_path": three}),
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(&three)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        r3.updated = since.saturating_sub(GRACE + 100);
+        save(&dir, &r3).unwrap();
+        let (ended, notices) = reap(&dir, &[], since, now());
+        assert_eq!(ended, vec![id3.clone()]);
+        assert!(notices[0].1.contains("closed without reporting"));
+        assert_eq!(
+            load(&dir.join(format!("{id3}.json"))).unwrap().state,
+            State::Working
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn record() -> Record {
         Record {
@@ -1127,7 +1438,9 @@ mod tests {
     fn sessions_are_noted_numbered_and_forgotten_a_day_after_they_close() {
         let dir = std::env::temp_dir().join(format!("huss-sessions-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let start = || begin_in(&dir, "My.App", Path::new("/dev/app"), Some("go"), true).unwrap();
+        let start = || {
+            begin_in(&dir, "My.App", Path::new("/dev/app"), Some("go"), true, false).unwrap()
+        };
         assert_eq!((start(), start()), ("my-app-1".into(), "my-app-2".into()));
         let mut old = load(&dir.join("my-app-1.json")).unwrap();
         assert_eq!(
@@ -1298,7 +1611,7 @@ mod tests {
     fn a_session_remembers_the_pane_it_was_started_in() {
         let dir = std::env::temp_dir().join(format!("huss-pane-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true).unwrap();
+        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true, false).unwrap();
         set_pane(&dir, &id, "%7");
         assert_eq!(load(&dir.join(format!("{id}.json"))).unwrap().pane, "%7");
         set_pane(&dir, &id, "");
@@ -1388,7 +1701,7 @@ mod tests {
     fn a_notice_is_only_built_for_a_session_that_was_told_about() {
         let dir = std::env::temp_dir().join(format!("huss-notice-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true).unwrap();
+        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true, false).unwrap();
         assert_eq!(notice_at(&dir, &id), None, "nothing while it starts");
         let mut r = load(&dir.join(format!("{id}.json"))).unwrap();
         take(&mut r, &event("UserPromptSubmit"));
@@ -1443,7 +1756,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("huss-reap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let since = now();
-        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true).unwrap();
+        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true, false).unwrap();
         let at = since + GRACE + 10;
         // It has only just started, so it is left alone; so is one whose pane is still there.
         assert_eq!(reap(&dir, &[], since, now()), (Vec::new(), Vec::new()));
@@ -1483,7 +1796,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("huss-alive-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let since = now();
-        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true).unwrap();
+        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true, false).unwrap();
         let mut r = load(&dir.join(format!("{id}.json"))).unwrap();
         r.pane = "%7".into();
         r.updated = since.saturating_sub(GRACE + 100);
@@ -1523,7 +1836,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("huss-told-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let since = now();
-        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true).unwrap();
+        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true, false).unwrap();
         let at = since + GRACE + 10;
         let (ended, notices) = reap(&dir, &[], since, at);
         assert_eq!(ended, vec![id.clone()]);
@@ -1562,7 +1875,7 @@ mod tests {
     fn a_session_from_an_earlier_run_is_marked_ended_without_a_notice() {
         let dir = std::env::temp_dir().join(format!("huss-reap-old-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true).unwrap();
+        let id = begin_in(&dir, "tally", Path::new("/dev/tally"), Some("go"), true, false).unwrap();
         let mut old = load(&dir.join(format!("{id}.json"))).unwrap();
         old.started = old.started.saturating_sub(10_000);
         old.updated = old.started;
@@ -1572,7 +1885,7 @@ mod tests {
         assert!(notices.is_empty());
         assert!(load(&dir.join(format!("{id}.json"))).unwrap().ended);
         // A session without a pane in tmux is not reaped here.
-        let ghost = begin_in(&dir, "ghost", Path::new("/dev/ghost"), None, false).unwrap();
+        let ghost = begin_in(&dir, "ghost", Path::new("/dev/ghost"), None, false, false).unwrap();
         assert_eq!(
             reap(&dir, &[], 0, now() + GRACE + 10),
             (Vec::new(), Vec::new())

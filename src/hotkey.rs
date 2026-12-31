@@ -55,6 +55,10 @@ pub enum AnswerKey {
     Digit(u8),
     Up,
     Down,
+    /// The previous question in a batch of questions.
+    Left,
+    /// The next question in a batch of questions, or its submit step.
+    Right,
     Enter,
     Escape,
 }

@@ -1,7 +1,7 @@
 # Copy to ~/.config/huss/config.toml and open Huss again. Every key is optional.
 
 # Names and terms you say, spelled as they should be typed. Keep it to a few dozen.
-vocabulary = ["tmux", "Ghostty", "worktree", "cargo clippy"]
+vocabulary = ["tmux", "Ghostty", "worktree", "cargo clippy", "kimi-k3.1-pro"]
 
 # Free the model after this many idle minutes. The next press loads it again while you talk.
 # 0 keeps it in memory.
@@ -19,21 +19,30 @@ activity_feed = true
 # What is still heard wrong, and what to type instead. Whole words, any case.
 [replacements]
 "ghosty" = "Ghostty"
+"kimi k3.1 pro" = "kimi-k3.1-pro"
 
-# The live monitor (tap right Option twice). It sends the transcript of what it hears, and a picture
-# of the screen when an answer needs one, to this model for its answers and its summary. The model has
-# to be quick and to read pictures. url is a server that speaks the Anthropic Messages API and takes
-# the key in key_file as a bearer token; with url empty nothing is sent, and the summary is the
-# plain transcript.
+# The live monitor (tap right Option twice). It sends the transcript of what it hears, the text of
+# the window in front, the context you attach (tap right Shift twice while it runs), and a picture of
+# the screen when an answer needs one, to this model for its
+# answers and its summary. The model has to be quick and to read pictures. url is a server that
+# speaks the Anthropic Messages API and takes the key in key_file as a bearer token; with url empty
+# nothing is sent, and the summary is the plain transcript.
 [monitor]
 model = "deepseek-v4.1-flash-low"
 url = ""
 key_file = "~/.config/huss/key"
+# Before each question, read where you are (the app in front, its window's title, page address,
+# selection and text in view) and send that along, so answers are about what you are looking at. With
+# false only the transcript goes, and a picture when the model asks for one.
+read_window = true
 
 # Inline suggestions in the box to type to the director, off unless turned on. After a short pause
 # in typing, the next few words are asked of a quick model and shown as grey ghost text: Tab or
-# Right arrow takes them, Esc (or typing on) clears them. The model must answer quickly and without
-# thinking; suggestions that fail or take longer than 2 seconds are dropped silently.
+# Right arrow takes them, Esc (or typing on) clears them. The model also gets a short block of
+# where you are (app, window, selection and the text in view, from the last background reading, never
+# waited for), so suggestions can name what is on screen; password fields are never read. The model
+# must answer quickly and without thinking; suggestions that fail or take longer than 2 seconds are
+# dropped silently.
 [autocomplete]
 enabled = false
 model = "deepseek-v4.1-flash-low"
@@ -60,7 +69,10 @@ raycast_roots = []
 # Program and arguments that start Claude; when claude-roost, the default, is not installed, plain
 # `claude` is used. They start the voice director, and sessions started by it. A
 # task said after "in <folder>" is appended as the prompt. One-shot runs add
-# `--permission-mode auto -p` before it and close their pane on exit.
+# `--permission-mode auto -p` before it and close their pane on exit. The director's
+# start_claude_session tool can also pass a model (on Roost, kimi-k3.1-pro and its
+# -low, -high and -max variants, which it prefers for web-heavy work), replacing any
+# --model given here for that session.
 claude_command = ["claude-roost"]
 # Program and arguments that start the voice director alone, such as a faster model than its
 # sessions use; empty means the same as claude_command. The director runs in Claude's auto mode

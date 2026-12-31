@@ -2,6 +2,7 @@
 //! for insertion, and frees the model after a while without work.
 
 use crate::config::Config;
+use crate::hlog;
 use crate::insert::{copy_only, insert};
 use crate::model::Model;
 use crate::session::{Event, Problem, Task};
@@ -66,7 +67,7 @@ impl Writer {
             match job {
                 Ok(Job::Warm) => {
                     if let Err(e) = self.warm() {
-                        eprintln!("huss: {e}");
+                        hlog!("{e}");
                     }
                 }
                 Ok(Job::Write {
@@ -92,7 +93,7 @@ impl Writer {
         if self.model.is_none() {
             let t = Instant::now();
             self.model = Some(Model::load(self.prompt.clone())?);
-            eprintln!("huss: model ready in {} ms", t.elapsed().as_millis());
+            hlog!("model ready in {} ms", t.elapsed().as_millis());
         }
         self.model.as_mut().ok_or_else(|| "no model".into())
     }
@@ -126,8 +127,8 @@ impl Writer {
             match text {
                 Ok(text) => {
                     // Times only: what was said is never logged.
-                    eprintln!(
-                        "huss: command transcribed {} ms after release",
+                    hlog!(
+                        "command transcribed {} ms after release",
                         released.elapsed().as_millis()
                     );
                     let _ = events.send(Event::CommandText { id, text, released });
@@ -160,8 +161,8 @@ impl Writer {
                 (Err(_), false) => "not pasted",
             };
             // Times only: what was said is never logged.
-            eprintln!(
-                "huss: {seconds:.1} s of sound, {outcome} {} ms after release",
+            hlog!(
+                "{seconds:.1} s of sound, {outcome} {} ms after release",
                 released.elapsed().as_millis()
             );
             let _ = events.send(Event::Done(done));

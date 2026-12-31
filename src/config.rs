@@ -67,6 +67,9 @@ pub struct Monitor {
     pub url: String,
     /// The file that holds its key.
     pub key_file: String,
+    /// Read the window in front (its app, title, address, selection and text in view) before each
+    /// question, and send that along.
+    pub read_window: bool,
 }
 
 impl Default for Monitor {
@@ -75,6 +78,7 @@ impl Default for Monitor {
             model: "deepseek-v4.1-flash-low".into(),
             url: String::new(),
             key_file: "~/.config/huss/key".into(),
+            read_window: true,
         }
     }
 }
@@ -399,6 +403,9 @@ mod tests {
         let config = Config::parse("[monitor]\nmodel = \"other\"").unwrap();
         assert_eq!(config.monitor.model, "other");
         assert_eq!(config.monitor.url, Monitor::default().url);
+        assert!(config.monitor.read_window);
+        let config = Config::parse("[monitor]\nread_window = false").unwrap();
+        assert!(!config.monitor.read_window);
         assert!(Config::parse("[monitor]\nkey = \"x\"").is_err());
     }
 }

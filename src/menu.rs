@@ -2,6 +2,7 @@
 //! dictation that could not be typed.
 
 use crate::insert::{copy_unsent, has_unsent};
+use crate::hlog;
 use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -182,7 +183,7 @@ fn toggle_login() {
         _ => unsafe { app.registerAndReturnError() },
     };
     if let Err(e) = done {
-        eprintln!("huss: Start at login: {}", e.localizedDescription());
+        hlog!("Start at login: {}", e.localizedDescription());
         unsafe { SMAppService::openSystemSettingsLoginItems() };
     }
 }

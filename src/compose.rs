@@ -1,4 +1,4 @@
-//! The box to type to the director: a glass capsule that unfolds where the pill sits when right
+//! The box to type in, to the director or, while the live monitor runs, for its context: a glass capsule that unfolds where the pill sits when right
 //! Shift is tapped twice. When the pill shows something, the box has no glass of its own: the
 //! pill's surface grows a foot for it, and the box draws in that, so there is one panel with one
 //! outline. An answer to a question is one more row after its options. The box takes the keyboard
@@ -21,6 +21,7 @@ use crate::overlay::{
     FRAME, HEIGHT, RADIUS, TICK, clear_panel, float, glass, round, scroll_at, snap, stretch,
 };
 use crate::place::{self, PANEL};
+use crate::session::For;
 use crate::waveform::Waveform;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -680,6 +681,8 @@ struct Page {
     begun: Track,
     /// The grey suggestion shown after the caret, also kept in the editor to draw.
     ghost: Option<String>,
+    /// An empty box can be sent as well: it takes something away.
+    clears: bool,
 }
 
 impl Page {
@@ -688,6 +691,7 @@ impl Page {
         text: &str,
         width: f64,
         number: Option<usize>,
+        clears: bool,
         hooks: Hooks,
         mtm: MainThreadMarker,
     ) -> Page {
@@ -778,7 +782,7 @@ impl Page {
         let page = Page {
             view,
             scroll,
-            ready: Track::at(f64::from(message(text).is_some())),
+            ready: Track::at(f64::from(clears || message(text).is_some())),
             begun: Track::at(f64::from(!text.is_empty())),
             editor,
             placeholder: label,
@@ -794,6 +798,7 @@ impl Page {
             lit_arrow,
             width,
             ghost: None,
+            clears,
         };
         page.draw(HEIGHT);
         page
@@ -870,7 +875,8 @@ impl Page {
     /// Lights the button and moves the placeholder for the text as it is now.
     fn react(&mut self) {
         let text = self.text();
-        self.ready.go(f64::from(message(&text).is_some()), LIGHT);
+        let ready = self.clears || message(&text).is_some();
+        self.ready.go(f64::from(ready), LIGHT);
         let begun = !text.is_empty();
         self.begun
             .go(f64::from(begun), if begun { 0.0 } else { PROMPT });
@@ -969,11 +975,14 @@ pub struct Composer {
     /// What is in the box while it is open.
     page: Option<Page>,
     leaving: Option<Leaving>,
-    /// The question the open box answers, or `None` for a message to the director.
-    ask: Option<u64>,
+    /// What the open box is for.
+    to: For,
     /// What was typed to the director and not sent, and to a question.
     draft: String,
     reply: Option<(u64, String)>,
+    /// What was last in the box for the monitor, and what of it was sent: its context now.
+    notes: String,
+    attached: String,
     width: Track,
     height: Track,
     alpha: Track,
@@ -1042,9 +1051,11 @@ impl Composer {
             ghost_ink,
             page: None,
             leaving: None,
-            ask: None,
+            to: For::Director,
             draft: String::new(),
             reply: None,
+            notes: String::new(),
+            attached: String::new(),
             width: Track::at(PANEL),
             height: Track::at(HEIGHT),
             alpha: Track::at(1.0),
@@ -1069,19 +1080,29 @@ impl Composer {
         self.page.is_some()
     }
 
-    /// Whether the box is open for a message to the director, or for question `ask`.
-    pub fn is_for(&self, ask: Option<u64>) -> bool {
-        self.is_open() && self.ask == ask
+    /// Whether the box is open for `to`.
+    pub fn is_for(&self, to: For) -> bool {
+        self.is_open() && self.to == to
     }
 
-    /// The question the open box answers.
-    pub fn asked(&self) -> Option<u64> {
-        self.ask.filter(|_| self.is_open())
+    /// Whether the open box is for the answer to a question.
+    pub fn answers(&self) -> bool {
+        self.is_open() && matches!(self.to, For::Answer(_))
     }
 
-    /// Whether there is anything typed in the open box but blanks.
+    /// Whether the open box holds something that would be lost: anything but blanks, or a context
+    /// other than the one the monitor has.
     pub fn begun(&self) -> bool {
-        self.message().is_some()
+        match self.message() {
+            Some((For::Monitor, text)) => text != self.attached,
+            other => other.is_some(),
+        }
+    }
+
+    /// The monitor that the context was for is over.
+    pub fn forget_context(&mut self) {
+        self.notes.clear();
+        self.attached.clear();
     }
 
     /// The size the open box has once it is still.
@@ -1236,11 +1257,11 @@ impl Composer {
 
     /// Opens the box with the keyboard in it, or turns an open one to something else. It unfolds
     /// from `from`, the size and opacity of the pill it takes over, or from the circle. On the
-    /// pill's surface `host` it only fades in, as that makes room for it. An answer is row
-    /// `number` of its question's card.
+    /// pill's surface `host` it only fades in, as that makes room for it, from the room it has
+    /// already. An answer is row `number` of its question's card.
     pub fn open(
         &mut self,
-        ask: Option<u64>,
+        to: For,
         number: Option<usize>,
         draft: Option<String>,
         from: Option<(NSSize, f64)>,
@@ -1249,33 +1270,39 @@ impl Composer {
         let mtm = self.panel.mtm();
         self.halt_suggest();
         self.requested.clear();
+        // Read where the user is while they start to type, so the first suggestion has context.
+        // The reading runs in the background and nothing waits for it.
+        if self.settings.enabled {
+            crate::locate::prewarm();
+        }
         self.keep_draft();
         if let Some(draft) = draft {
-            match ask {
-                Some(ask) => self.reply = Some((ask, draft)),
-                None => self.draft = draft,
-            }
+            self.keep(to, draft);
         }
-        let text = match (ask, &self.reply) {
-            (None, _) => self.draft.clone(),
-            (Some(ask), Some((id, text))) if ask == *id => text.clone(),
+        let text = match (to, &self.reply) {
+            (For::Director, _) => self.draft.clone(),
+            (For::Monitor, _) => self.notes.clone(),
+            (For::Answer(ask), Some((id, text))) if ask == *id => text.clone(),
             _ => String::new(),
         };
-        let placeholder = match ask {
-            Some(_) => "Type your answer",
-            None => "Message the director",
+        let placeholder = match to {
+            For::Answer(_) => "Type your answer",
+            For::Director => "Message the director",
+            For::Monitor => "Add context: a folder, file or note",
         };
+        let attached = to == For::Monitor && !self.attached.is_empty();
         let was_open = self.is_open();
         if let Some(old) = self.page.take() {
             old.view.removeFromSuperview();
         }
-        self.ask = ask;
+        self.to = to;
         self.number = number;
         let page = Page::new(
             placeholder,
             &text,
             self.target_width,
             number,
+            attached,
             self.hooks,
             mtm,
         );
@@ -1316,6 +1343,11 @@ impl Composer {
         } else {
             self.panel.makeKeyAndOrderFront(None);
             self.panel.makeFirstResponder(Some(&editor));
+        }
+        if attached && text.trim() == self.attached {
+            // The context there is, picked whole: typing puts another in its place, and Right arrow
+            // or a click goes on from it.
+            editor.setSelectedRange(NSRange::new(0, editor.string().length()));
         }
         editor.scrollRangeToVisible(editor.selectedRange());
         self.start_timer();
@@ -1364,7 +1396,7 @@ impl Composer {
                 return;
             };
             page.set_ghost(None);
-            if !self.settings.enabled || self.ask.is_some() || self.voice.now.is_some() {
+            if !self.settings.enabled || self.to != For::Director || self.voice.now.is_some() {
                 return;
             }
             let text = page.editor.string().to_string();
@@ -1387,7 +1419,7 @@ impl Composer {
     /// The pause in typing is over: asks the model for the next few words, off the main thread.
     pub fn suggest(&mut self) {
         self.pause = None;
-        if !self.settings.enabled || self.ask.is_some() || self.voice.now.is_some() {
+        if !self.settings.enabled || self.to != For::Director || self.voice.now.is_some() {
             return;
         }
         let Some(page) = self.page.as_ref() else {
@@ -1409,7 +1441,9 @@ impl Composer {
         let _ = std::thread::Builder::new()
             .name("huss-suggest".into())
             .spawn(move || {
-                let out = crate::predict::suggest(&settings, &text, &cancel);
+                // The last place read, never a new reading: a slow app must not hold up a suggestion.
+                let place = crate::locate::recent();
+                let out = crate::predict::suggest(&settings, &text, place.as_ref(), &cancel);
                 DispatchQueue::main().exec_async(move || (hooks.suggested)(generation, out));
             });
     }
@@ -1421,7 +1455,7 @@ impl Composer {
         }
         if id != self.generation
             || !self.settings.enabled
-            || self.ask.is_some()
+            || self.to != For::Director
             || self.voice.now.is_some()
         {
             return;
@@ -1474,6 +1508,12 @@ impl Composer {
         had
     }
 
+    /// Only for show: the monitor has `text` as its context.
+    pub fn preview_context(&mut self, text: &str) {
+        self.attached = text.to_owned();
+        self.notes = text.to_owned();
+    }
+
     /// Only for show: sets the ghost text in the open box.
     pub fn preview_ghost(&mut self, text: &str) {
         if let Some(page) = self.page.as_mut() {
@@ -1487,8 +1527,10 @@ impl Composer {
     }
 
     /// The message in the box and what it is for, if there is one to send.
-    pub fn message(&self) -> Option<(Option<u64>, String)> {
-        Some((self.ask, message(&self.page.as_ref()?.text())?))
+    pub fn message(&self) -> Option<(For, String)> {
+        let page = self.page.as_ref()?;
+        let text = message(&page.text()).or(page.clears.then(String::new))?;
+        Some((self.to, text))
     }
 
     /// Keeps what is in the box for the next time it opens.
@@ -1496,23 +1538,29 @@ impl Composer {
         let Some(page) = &self.page else {
             return;
         };
-        let text = page.text();
-        match self.ask {
-            Some(ask) => self.reply = Some((ask, text)),
-            None => self.draft = text,
+        self.keep(self.to, page.text());
+    }
+
+    /// Keeps `text` for the next time the box opens for `to`.
+    fn keep(&mut self, to: For, text: String) {
+        match to {
+            For::Answer(ask) => self.reply = Some((ask, text)),
+            For::Director => self.draft = text,
+            For::Monitor => self.notes = text,
         }
     }
 
-    /// Closes the box, keeping what was typed. It lets go of the keyboard at once.
-    pub fn close(&mut self) {
+    /// Closes the box, keeping what was typed. It lets go of the keyboard at once. On the pill's
+    /// surface it goes down with the room that leaves, to `room`.
+    pub fn close(&mut self, room: f64) {
         self.keep_draft();
-        self.leave(false);
+        self.leave(false, room);
     }
 
     /// Closes the box after its message was sent, with the pill already at work above it.
-    pub fn close_sent(&mut self) {
+    pub fn close_sent(&mut self, room: f64) {
         self.forget_draft();
-        self.leave(true);
+        self.leave(true, room);
     }
 
     /// Hands over the contents of the box, just sent, for the pill to carry on with: a view and
@@ -1535,13 +1583,18 @@ impl Composer {
     }
 
     fn forget_draft(&mut self) {
-        match self.ask {
-            Some(_) => self.reply = None,
-            None => self.draft.clear(),
+        match self.to {
+            For::Answer(_) => self.reply = None,
+            For::Director => self.draft.clear(),
+            // It stays the monitor's, to be read again and changed.
+            For::Monitor => {
+                self.attached = self.message().map(|(_, text)| text).unwrap_or_default();
+                self.notes = self.attached.clone();
+            }
         }
     }
 
-    fn leave(&mut self, sent: bool) {
+    fn leave(&mut self, sent: bool, room: f64) {
         self.halt_suggest();
         self.requested.clear();
         let Some(mut page) = self.page.take() else {
@@ -1563,7 +1616,7 @@ impl Composer {
         };
         if hosted {
             // The surface takes its room back, and the box goes down with that.
-            leaving.height.go(0.0, motion::MORPH);
+            leaving.height.go(room, motion::MORPH);
         } else if !reduce_motion() {
             leaving.width.go(motion::BLOB, CLOSE);
             leaving.height.go(HEIGHT, CLOSE);
@@ -1597,7 +1650,7 @@ impl Composer {
             moving |= self.voice.moving();
         }
         if let Some(page) = &self.page {
-            let (width, height) = (snap(self.width.now()), self.height.now().round());
+            let (width, height) = (self.within(self.width.now()), self.height.now().round());
             self.panel.setFrame_display(self.place(width, height), true);
             self.glass.setAlphaValue(self.alpha.now());
             page.draw(height);
@@ -1614,7 +1667,7 @@ impl Composer {
         }
         if let Some(leaving) = &self.leaving {
             let t = leaving.start.elapsed().as_secs_f64();
-            let (width, height) = (snap(leaving.width.now()), leaving.height.now().round());
+            let (width, height) = (self.within(leaving.width.now()), leaving.height.now().round());
             self.ghost.setFrame_display(self.place(width, height), true);
             let rise = if leaving.sent && !reduce_motion() {
                 motion::sent_rise(t)
@@ -1641,6 +1694,12 @@ impl Composer {
         if !moving {
             self.stop_timer();
         }
+    }
+
+    /// `width`, or as much of it as the pill's surface has while it widens or narrows: the box never
+    /// sticks out of it.
+    fn within(&self, width: f64) -> f64 {
+        snap(self.host.map_or(width, |host| width.min(host.size.width)))
     }
 
     /// The capsule at `width` and `height`, standing where the pill stands, or on the foot of the
